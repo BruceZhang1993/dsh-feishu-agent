@@ -58,6 +58,13 @@ const EN = {
   reasoningEffortHint: 'Empty uses the adapter default. Users can switch per session with /thinking.',
   agentPreset: 'Agent preset',
   agentPresetHint: 'Empty uses the deployment default. A PTC preset exposes run_code sub-calls in the card.',
+  followDefault: 'Follow the DSH default',
+  loadingChoices: 'Loading choices…',
+  notAvailable: 'not currently available',
+  providerHint: 'Only providers the deployment can route to are listed.',
+  modelHintGrouped: 'Grouped by provider; choosing a model also records its provider.',
+  reasoningEffortHintFallback: 'The selected model does not advertise a thinking level; the usual values are offered.',
+  presetBroken: 'cannot compose a session',
   idleTimeoutMin: 'Release after (minutes idle)',
   idleTimeoutHint: '0 keeps conversations until the process exits.',
   maxSessions: 'Maximum live sessions',
@@ -151,6 +158,13 @@ const ZH = {
   reasoningEffortHint: '留空使用适配器默认。用户可用 /thinking 按会话切换。',
   agentPreset: 'Agent Preset',
   agentPresetHint: '留空使用部署默认。PTC 类 preset 会在卡片里展开 run_code 子调用。',
+  followDefault: '跟随 DSH 默认',
+  loadingChoices: '正在加载可选项…',
+  notAvailable: '当前不可用',
+  providerHint: '只列出当前部署实际可路由的 Provider。',
+  modelHintGrouped: '按 Provider 分组；选中模型会同时记录它的 Provider。',
+  reasoningEffortHintFallback: '所选模型没有声明思考档位，这里给出常见取值。',
+  presetBroken: '无法组成会话',
   idleTimeoutMin: '空闲释放（分钟）',
   idleTimeoutHint: '0 表示进程退出前不释放。',
   maxSessions: '最大并发会话数',
@@ -331,6 +345,96 @@ function Section({ title, children }) {
 }
 
 /**
+ * Minimal snapshot store: the shape a slot `hooks` compartment expects.
+ * @param {object} initial - initial snapshot.
+ * @returns {{ getSnapshot: () => object, subscribe: (fn: () => void) => () => void, set: (next: object) => void }} store.
+ */
+function createStore(initial) {
+  let value = initial;
+  const listeners = new Set();
+  return {
+    getSnapshot: () => value,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    set(next) {
+      value = next;
+      for (const listener of [...listeners]) listener();
+    },
+  };
+}
+
+/**
+ * Load the model and preset catalogs the form's selectors offer.
+ *
+ * Both are optional faces of the Client assembly: a deployment without them
+ * still renders the page, with each selector degrading to a text field. A load
+ * failure is surfaced in the snapshot rather than thrown, so one unavailable
+ * catalog cannot blank the whole page.
+ *
+ * @param {{ remote?: object }} ctx - client context.
+ * @returns {{ store: object, load: () => Promise<void>, snapshot: () => object }} catalog controller.
+ */
+function createCatalog(ctx) {
+  const store = createStore({ status: 'idle', models: null, presets: null, error: null });
+  let inflight = null;
+
+  /**
+   * Call one optional Remote method.
+   *
+   * The namespace may be absent from this deployment's Client assembly, which
+   * surfaces as a thrown proxy access rather than a missing property, so the
+   * whole resolution stays inside the try.
+   *
+   * @param {(context: object) => object | undefined} pick - namespace selector.
+   * @param {string} method - method name on that namespace.
+   * @returns {Promise<{ ok: boolean, value?: unknown, reason?: string }>} the outcome.
+   */
+  const call = async (pick, method) => {
+    try {
+      const target = pick(ctx);
+      const fn = target?.[method];
+      if (typeof fn !== 'function') return { ok: false, reason: `${method} unavailable` };
+      const response = await fn.call(target);
+      if (response && response.ok === false) {
+        return { ok: false, reason: `${response.error?.code ?? 'error'}: ${response.error?.message ?? ''}` };
+      }
+      return { ok: true, value: response?.value ?? response };
+    } catch (error) {
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    }
+  };
+
+  const load = () => {
+    if (inflight) return inflight;
+    // A degraded load still counts as done: retrying on every render would
+    // hammer the Remote. The page reload path re-mounts and loads again.
+    if (store.getSnapshot().status === 'ready') return Promise.resolve();
+    store.set({ ...store.getSnapshot(), status: 'loading', error: null });
+    inflight = Promise.all([
+      call((context) => context.remote?.session, 'modelCatalog'),
+      call((context) => context.remote?.agentPresets, 'list'),
+    ])
+      .then(([models, presets]) => {
+        const failures = [models, presets].filter((entry) => !entry.ok).map((entry) => entry.reason);
+        store.set({
+          status: 'ready',
+          models: models.ok ? models.value : null,
+          presets: presets.ok ? presets.value?.presets ?? null : null,
+          error: failures.length > 0 ? failures.join('; ') : null,
+        });
+      })
+      .finally(() => {
+        inflight = null;
+      });
+    return inflight;
+  };
+
+  return { store, load };
+}
+
+/**
  * Contain a render failure inside this page instead of blanking the panel.
  */
 class PageBoundary extends React.Component {
@@ -370,12 +474,16 @@ class PageBoundary extends React.Component {
  * @param {(key: string) => string} props.t - locale lookup.
  * @returns {object|null} React element.
  */
-function FeishuAgentBody({ state, mutate, t }) {
+function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog }) {
   const [advanced, setAdvanced] = React.useState(false);
   const [draft, setDraft] = React.useState({});
   const [busy, setBusy] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
   const [savedAt, setSavedAt] = React.useState(0);
+
+  React.useEffect(() => {
+    if (typeof loadCatalog === 'function') loadCatalog();
+  }, []);
 
   if (!state) return null;
   if (state.status === 'unavailable') {
@@ -538,6 +646,232 @@ function FeishuAgentBody({ state, mutate, t }) {
       ),
     );
 
+  // ── model / preset selectors ─────────────────────────────────────────────
+  //
+  // Choices come from the Host catalogs rather than free text, so a value that
+  // cannot route is not offered in the first place. When a catalog is missing
+  // (for example a deployment without the session Remote), each field degrades
+  // to a plain text input instead of disappearing.
+
+  const modelCatalog = catalog?.value?.models ?? null;
+  const presetRoster = catalog?.value?.presets ?? null;
+  // Three states matter: no catalog face at all (this seat did not receive the
+  // hook, so fall back to text), a catalog that has not arrived yet (show a
+  // disabled placeholder), and a loaded catalog (offer real choices).
+  const hasCatalog = catalog !== null && catalog !== undefined;
+  const catalogReady = !hasCatalog || catalog.status === 'ready';
+
+  /**
+   * A disabled selector standing in while a catalog loads, so the field never
+   * flashes a text input and then turn into a menu.
+   * @param {string} label - field label.
+   * @param {string} [hint] - help text.
+   * @returns {object} React element.
+   */
+  const loadingField = (label, hint) =>
+    h(
+      Field,
+      { label, hint },
+      h(
+        'select',
+        { disabled: true, style: inputStyle },
+        h('option', { value: '' }, t('loadingChoices')),
+      ),
+    );
+  const selectedProvider = String(current(['session', 'provider'], '') ?? '');
+  const selectedModel = String(current(['session', 'model'], '') ?? '');
+  const groups = Array.isArray(modelCatalog) ? [] : (modelCatalog?.groups ?? []);
+
+  /**
+   * Find one model entry across every provider group.
+   * @param {string} provider - provider id, or '' to match any.
+   * @param {string} model - model id.
+   * @returns {{ provider: string, entry: object } | null} the match.
+   */
+  const findModel = (provider, model) => {
+    for (const group of groups) {
+      if (provider && group.id !== provider) continue;
+      const entry = (group.models ?? []).find((candidate) => candidate.id === model);
+      if (entry) return { provider: group.id, entry };
+    }
+    return null;
+  };
+
+  /** Provider selector: only routes the catalog reports as routable. */
+  const providerField = () => {
+    if (!Array.isArray(modelCatalog?.groups)) {
+      return catalogReady
+        ? textField(['session', 'provider'], t('provider'), t('providerHint'))
+        : loadingField(t('provider'), t('providerHint'));
+    }
+    const options = [['', t('followDefault')], ...groups.map((group) => [group.id, group.name || group.id])];
+    if (selectedProvider && !groups.some((group) => group.id === selectedProvider)) {
+      options.push([selectedProvider, `${selectedProvider}（${t('notAvailable')}）`]);
+    }
+    return h(
+      Field,
+      { label: t('provider'), hint: t('providerHint') },
+      h(
+        'select',
+        {
+          value: selectedProvider,
+          disabled,
+          onChange: (event) => {
+            const nextProvider = event.target.value;
+            // A provider change usually invalidates the model, so clear it in
+            // the same batch unless the current model still belongs there.
+            const stillValid = nextProvider
+              ? (groups.find((group) => group.id === nextProvider)?.models ?? []).some((model) => model.id === selectedModel)
+              : true;
+            setDraft((currentDraft) => ({
+              ...currentDraft,
+              'session.provider': nextProvider,
+              ...(stillValid ? {} : { 'session.model': '' }),
+            }));
+            setFailed(false);
+          },
+          style: inputStyle,
+        },
+        ...options.map(([value, label]) => h('option', { key: value, value }, label)),
+      ),
+    );
+  };
+
+  /** Model selector: grouped by provider; a pick sets both fields at once. */
+  const modelField = () => {
+    if (!Array.isArray(modelCatalog?.groups)) {
+      return catalogReady
+        ? textField(['session', 'model'], t('model'), t('modelHint'))
+        : loadingField(t('model'), t('modelHint'));
+    }
+    const SEP = '\u0000';
+    /** @type {object[]} */
+    const options = [];
+    /** @type {string} */
+    let value = '';
+
+    if (selectedProvider) {
+      const group = groups.find((candidate) => candidate.id === selectedProvider);
+      const models = group?.models ?? [];
+      options.push(h('option', { key: '__default', value: '' }, t('followDefault')));
+      for (const model of models) {
+        options.push(h('option', { key: model.id, value: model.id }, model.name || model.id));
+      }
+      const known = models.some((model) => model.id === selectedModel);
+      if (selectedModel && !known) {
+        options.push(h('option', { key: '__stale', value: selectedModel }, `${selectedModel}（${t('notAvailable')}）`));
+      }
+      value = selectedModel;
+    } else {
+      options.push(h('option', { key: '__default', value: '' }, t('followDefault')));
+      for (const group of groups) {
+        const models = group.models ?? [];
+        if (models.length === 0) continue;
+        options.push(
+          h(
+            'optgroup',
+            { key: group.id, label: group.name || group.id },
+            ...models.map((model) =>
+              h('option', { key: `${group.id}:${model.id}`, value: `${group.id}${SEP}${model.id}` }, model.name || model.id),
+            ),
+          ),
+        );
+      }
+      // A configured model with no provider recorded still needs to show as
+      // selected, so the pair is resolved back to its owning provider.
+      if (selectedModel) {
+        const match = findModel('', selectedModel);
+        if (match) value = `${match.provider}${SEP}${selectedModel}`;
+        else options.push(h('option', { key: '__stale', value: '' }, `${selectedModel}（${t('notAvailable')}）`));
+      }
+    }
+
+    const onChange = (event) => {
+      const raw = event.target.value;
+      if (selectedProvider) {
+        setDraft((currentDraft) => ({ ...currentDraft, 'session.model': raw }));
+        setFailed(false);
+        return;
+      }
+      if (raw === '') {
+        setDraft((currentDraft) => ({ ...currentDraft, 'session.model': '', 'session.provider': '' }));
+        setFailed(false);
+        return;
+      }
+      const [provider, model] = raw.split(SEP);
+      setDraft((currentDraft) => ({ ...currentDraft, 'session.provider': provider, 'session.model': model }));
+      setFailed(false);
+    };
+
+    return h(
+      Field,
+      { label: t('model'), hint: selectedProvider ? t('modelHint') : t('modelHintGrouped') },
+      h('select', { value, disabled, onChange, style: inputStyle }, ...options),
+    );
+  };
+
+  /** Thinking effort: the selected model's own effort list, when it advertises one. */
+  const effortField = () => {
+    const match = findModel(selectedProvider, selectedModel);
+    const advertised = match?.entry?.reasoning?.efforts;
+    const options = [['', t('followDefault')]];
+    if (Array.isArray(advertised) && advertised.length > 0) {
+      for (const effort of advertised) options.push([effort.id, effort.name || effort.id]);
+    } else {
+      for (const id of ['low', 'medium', 'high', 'xhigh', 'max']) options.push([id, id]);
+    }
+    const currentEffort = String(current(['session', 'reasoningEffort'], '') ?? '');
+    if (currentEffort && !options.some(([value]) => value === currentEffort)) {
+      options.push([currentEffort, `${currentEffort}（${t('notAvailable')}）`]);
+    }
+    return h(
+      Field,
+      { label: t('reasoningEffort'), hint: Array.isArray(advertised) && advertised.length > 0 ? t('reasoningEffortHint') : t('reasoningEffortHintFallback') },
+      h(
+        'select',
+        {
+          value: currentEffort,
+          disabled,
+          onChange: (event) => edit(['session', 'reasoningEffort'], event.target.value),
+          style: inputStyle,
+        },
+        ...options.map(([value, label]) => h('option', { key: value, value }, label)),
+      ),
+    );
+  };
+
+  /** Agent preset selector: the deployment's roster. */
+  const presetField = () => {
+    if (!Array.isArray(presetRoster)) {
+      return catalogReady
+        ? textField(['session', 'agentPreset'], t('agentPreset'), t('agentPresetHint'))
+        : loadingField(t('agentPreset'), t('agentPresetHint'));
+    }
+    const options = [['', t('followDefault')]];
+    for (const preset of presetRoster) {
+      const label = preset.name && preset.name !== preset.id ? `${preset.name}（${preset.id}）` : preset.id;
+      options.push([preset.id, preset.broken ? `${label} — ${t('presetBroken')}` : label]);
+    }
+    const currentPreset = String(current(['session', 'agentPreset'], '') ?? '');
+    if (currentPreset && !presetRoster.some((preset) => preset.id === currentPreset)) {
+      options.push([currentPreset, `${currentPreset}（${t('notAvailable')}）`]);
+    }
+    return h(
+      Field,
+      { label: t('agentPreset'), hint: t('agentPresetHint') },
+      h(
+        'select',
+        {
+          value: currentPreset,
+          disabled,
+          onChange: (event) => edit(['session', 'agentPreset'], event.target.value),
+          style: inputStyle,
+        },
+        ...options.map(([value, label]) => h('option', { key: value, value }, label)),
+      ),
+    );
+  };
+
   const colorOptions = TEMPLATE_COLORS.map(([color, key]) => [color, key]);
 
   return h(
@@ -635,16 +969,10 @@ function FeishuAgentBody({ state, mutate, t }) {
       Section,
       { title: t('session') },
       textField(['session', 'workspace'], t('workspace'), t('workspaceHint'), { placeholder: '/home/me/Projects/foo' }),
-      textField(['session', 'provider'], t('provider'), ''),
-      textField(['session', 'model'], t('model'), t('modelHint')),
-      selectField(['session', 'reasoningEffort'], t('reasoningEffort'), [
-        ['', 'default'],
-        ['low', 'low'],
-        ['medium', 'medium'],
-        ['high', 'high'],
-        ['max', 'max'],
-      ], t('reasoningEffortHint')),
-      textField(['session', 'agentPreset'], t('agentPreset'), t('agentPresetHint')),
+      providerField(),
+      modelField(),
+      effortField(),
+      presetField(),
       h(
         'div',
         { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 } },
@@ -809,7 +1137,14 @@ function PluginRowConfigPage(props) {
   }
   const form = props.form;
   if (!form) return null;
-  return h(PageBoundary, null, h(FeishuAgentBody, { state: form.state, mutate: form.mutate, t }));
+  const catalog = typeof props.useCatalog === 'function' ? props.useCatalog((snapshot) => snapshot) : null;
+  return h(PageBoundary, null, h(FeishuAgentBody, {
+    state: form.state,
+    mutate: form.mutate,
+    t,
+    catalog,
+    loadCatalog: props.loadCatalog,
+  }));
 }
 
 /**
@@ -825,15 +1160,23 @@ function PluginRowConfigPage(props) {
 function SettingsSectionPage(props) {
   const t = typeof props.t === 'function' ? props.t : (key) => key;
   const state = props.useConfig((snapshot) => snapshot);
-  return h(PageBoundary, null, h(FeishuAgentBody, { state, mutate: props.mutate, t }));
+  const catalog = props.useCatalog((snapshot) => snapshot);
+  return h(PageBoundary, null, h(FeishuAgentBody, {
+    state,
+    mutate: props.mutate,
+    t,
+    catalog,
+    loadCatalog: props.loadCatalog,
+  }));
 }
 
 export default {
-  inject: ['slots', 'configForms', 'locale'],
+  inject: ['slots', 'configForms', 'locale', 'remote'],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'feishu-agent: settings dictionaries');
 
     const form = ctx.configForms.get(ENTRY_ID);
+    const catalog = createCatalog(ctx);
     // The row's own configuration page in Plugins, for anyone already there.
     ctx.effect(
       () =>
@@ -844,6 +1187,10 @@ export default {
                 name: 'plugins.row.config',
                 key: `dsh-feishu-agent#${ENTRY_ID}`,
                 locale: NS,
+                inject: () => ({
+                  hooks: { catalog: catalog.store },
+                  loadCatalog: catalog.load,
+                }),
               },
               PluginRowConfigPage,
             ),
@@ -866,8 +1213,9 @@ export default {
                 label: () => ctx.locale.resolveText({ zh: '飞书 Agent', en: 'Feishu agent' }),
                 locale: NS,
                 inject: () => ({
-                  hooks: { config: form },
+                  hooks: { config: form, catalog: catalog.store },
                   mutate: (ops) => form.mutate(ops),
+                  loadCatalog: catalog.load,
                 }),
               },
               SettingsSectionPage,

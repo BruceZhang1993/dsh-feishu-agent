@@ -76,6 +76,13 @@ var EN = {
   reasoningEffortHint: "Empty uses the adapter default. Users can switch per session with /thinking.",
   agentPreset: "Agent preset",
   agentPresetHint: "Empty uses the deployment default. A PTC preset exposes run_code sub-calls in the card.",
+  followDefault: "Follow the DSH default",
+  loadingChoices: "Loading choices\u2026",
+  notAvailable: "not currently available",
+  providerHint: "Only providers the deployment can route to are listed.",
+  modelHintGrouped: "Grouped by provider; choosing a model also records its provider.",
+  reasoningEffortHintFallback: "The selected model does not advertise a thinking level; the usual values are offered.",
+  presetBroken: "cannot compose a session",
   idleTimeoutMin: "Release after (minutes idle)",
   idleTimeoutHint: "0 keeps conversations until the process exits.",
   maxSessions: "Maximum live sessions",
@@ -167,6 +174,13 @@ var ZH = {
   reasoningEffortHint: "\u7559\u7A7A\u4F7F\u7528\u9002\u914D\u5668\u9ED8\u8BA4\u3002\u7528\u6237\u53EF\u7528 /thinking \u6309\u4F1A\u8BDD\u5207\u6362\u3002",
   agentPreset: "Agent Preset",
   agentPresetHint: "\u7559\u7A7A\u4F7F\u7528\u90E8\u7F72\u9ED8\u8BA4\u3002PTC \u7C7B preset \u4F1A\u5728\u5361\u7247\u91CC\u5C55\u5F00 run_code \u5B50\u8C03\u7528\u3002",
+  followDefault: "\u8DDF\u968F DSH \u9ED8\u8BA4",
+  loadingChoices: "\u6B63\u5728\u52A0\u8F7D\u53EF\u9009\u9879\u2026",
+  notAvailable: "\u5F53\u524D\u4E0D\u53EF\u7528",
+  providerHint: "\u53EA\u5217\u51FA\u5F53\u524D\u90E8\u7F72\u5B9E\u9645\u53EF\u8DEF\u7531\u7684 Provider\u3002",
+  modelHintGrouped: "\u6309 Provider \u5206\u7EC4\uFF1B\u9009\u4E2D\u6A21\u578B\u4F1A\u540C\u65F6\u8BB0\u5F55\u5B83\u7684 Provider\u3002",
+  reasoningEffortHintFallback: "\u6240\u9009\u6A21\u578B\u6CA1\u6709\u58F0\u660E\u601D\u8003\u6863\u4F4D\uFF0C\u8FD9\u91CC\u7ED9\u51FA\u5E38\u89C1\u53D6\u503C\u3002",
+  presetBroken: "\u65E0\u6CD5\u7EC4\u6210\u4F1A\u8BDD",
   idleTimeoutMin: "\u7A7A\u95F2\u91CA\u653E\uFF08\u5206\u949F\uFF09",
   idleTimeoutHint: "0 \u8868\u793A\u8FDB\u7A0B\u9000\u51FA\u524D\u4E0D\u91CA\u653E\u3002",
   maxSessions: "\u6700\u5927\u5E76\u53D1\u4F1A\u8BDD\u6570",
@@ -313,6 +327,60 @@ function Section({ title, children }) {
     children
   );
 }
+function createStore(initial) {
+  let value = initial;
+  const listeners = /* @__PURE__ */ new Set();
+  return {
+    getSnapshot: () => value,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    set(next) {
+      value = next;
+      for (const listener of [...listeners]) listener();
+    }
+  };
+}
+function createCatalog(ctx) {
+  const store = createStore({ status: "idle", models: null, presets: null, error: null });
+  let inflight = null;
+  const call = async (pick, method) => {
+    try {
+      const target = pick(ctx);
+      const fn = target?.[method];
+      if (typeof fn !== "function") return { ok: false, reason: `${method} unavailable` };
+      const response = await fn.call(target);
+      if (response && response.ok === false) {
+        return { ok: false, reason: `${response.error?.code ?? "error"}: ${response.error?.message ?? ""}` };
+      }
+      return { ok: true, value: response?.value ?? response };
+    } catch (error) {
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  const load = () => {
+    if (inflight) return inflight;
+    if (store.getSnapshot().status === "ready") return Promise.resolve();
+    store.set({ ...store.getSnapshot(), status: "loading", error: null });
+    inflight = Promise.all([
+      call((context) => context.remote?.session, "modelCatalog"),
+      call((context) => context.remote?.agentPresets, "list")
+    ]).then(([models, presets]) => {
+      const failures = [models, presets].filter((entry) => !entry.ok).map((entry) => entry.reason);
+      store.set({
+        status: "ready",
+        models: models.ok ? models.value : null,
+        presets: presets.ok ? presets.value?.presets ?? null : null,
+        error: failures.length > 0 ? failures.join("; ") : null
+      });
+    }).finally(() => {
+      inflight = null;
+    });
+    return inflight;
+  };
+  return { store, load };
+}
 var PageBoundary = class extends import_react.default.Component {
   constructor(props) {
     super(props);
@@ -333,12 +401,15 @@ var PageBoundary = class extends import_react.default.Component {
     return this.props.children;
   }
 };
-function FeishuAgentBody({ state, mutate, t }) {
+function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog }) {
   const [advanced, setAdvanced] = import_react.default.useState(false);
   const [draft, setDraft] = import_react.default.useState({});
   const [busy, setBusy] = import_react.default.useState(false);
   const [failed, setFailed] = import_react.default.useState(false);
   const [savedAt, setSavedAt] = import_react.default.useState(0);
+  import_react.default.useEffect(() => {
+    if (typeof loadCatalog === "function") loadCatalog();
+  }, []);
   if (!state) return null;
   if (state.status === "unavailable") {
     return h("div", { style: { padding: 16, fontSize: 13, color: "var(--dsw-alias-label-secondary)" } }, t("unavailable"));
@@ -438,6 +509,180 @@ function FeishuAgentBody({ state, mutate, t }) {
       ...options.map(([optionValue, optionLabel]) => h("option", { key: optionValue, value: optionValue }, t(optionLabel)))
     )
   );
+  const modelCatalog = catalog?.value?.models ?? null;
+  const presetRoster = catalog?.value?.presets ?? null;
+  const hasCatalog = catalog !== null && catalog !== void 0;
+  const catalogReady = !hasCatalog || catalog.status === "ready";
+  const loadingField = (label, hint) => h(
+    Field,
+    { label, hint },
+    h(
+      "select",
+      { disabled: true, style: inputStyle },
+      h("option", { value: "" }, t("loadingChoices"))
+    )
+  );
+  const selectedProvider = String(current(["session", "provider"], "") ?? "");
+  const selectedModel = String(current(["session", "model"], "") ?? "");
+  const groups = Array.isArray(modelCatalog) ? [] : modelCatalog?.groups ?? [];
+  const findModel = (provider, model) => {
+    for (const group of groups) {
+      if (provider && group.id !== provider) continue;
+      const entry = (group.models ?? []).find((candidate) => candidate.id === model);
+      if (entry) return { provider: group.id, entry };
+    }
+    return null;
+  };
+  const providerField = () => {
+    if (!Array.isArray(modelCatalog?.groups)) {
+      return catalogReady ? textField(["session", "provider"], t("provider"), t("providerHint")) : loadingField(t("provider"), t("providerHint"));
+    }
+    const options = [["", t("followDefault")], ...groups.map((group) => [group.id, group.name || group.id])];
+    if (selectedProvider && !groups.some((group) => group.id === selectedProvider)) {
+      options.push([selectedProvider, `${selectedProvider}\uFF08${t("notAvailable")}\uFF09`]);
+    }
+    return h(
+      Field,
+      { label: t("provider"), hint: t("providerHint") },
+      h(
+        "select",
+        {
+          value: selectedProvider,
+          disabled,
+          onChange: (event) => {
+            const nextProvider = event.target.value;
+            const stillValid = nextProvider ? (groups.find((group) => group.id === nextProvider)?.models ?? []).some((model) => model.id === selectedModel) : true;
+            setDraft((currentDraft) => ({
+              ...currentDraft,
+              "session.provider": nextProvider,
+              ...stillValid ? {} : { "session.model": "" }
+            }));
+            setFailed(false);
+          },
+          style: inputStyle
+        },
+        ...options.map(([value2, label]) => h("option", { key: value2, value: value2 }, label))
+      )
+    );
+  };
+  const modelField = () => {
+    if (!Array.isArray(modelCatalog?.groups)) {
+      return catalogReady ? textField(["session", "model"], t("model"), t("modelHint")) : loadingField(t("model"), t("modelHint"));
+    }
+    const SEP = "\0";
+    const options = [];
+    let value2 = "";
+    if (selectedProvider) {
+      const group = groups.find((candidate) => candidate.id === selectedProvider);
+      const models = group?.models ?? [];
+      options.push(h("option", { key: "__default", value: "" }, t("followDefault")));
+      for (const model of models) {
+        options.push(h("option", { key: model.id, value: model.id }, model.name || model.id));
+      }
+      const known = models.some((model) => model.id === selectedModel);
+      if (selectedModel && !known) {
+        options.push(h("option", { key: "__stale", value: selectedModel }, `${selectedModel}\uFF08${t("notAvailable")}\uFF09`));
+      }
+      value2 = selectedModel;
+    } else {
+      options.push(h("option", { key: "__default", value: "" }, t("followDefault")));
+      for (const group of groups) {
+        const models = group.models ?? [];
+        if (models.length === 0) continue;
+        options.push(
+          h(
+            "optgroup",
+            { key: group.id, label: group.name || group.id },
+            ...models.map(
+              (model) => h("option", { key: `${group.id}:${model.id}`, value: `${group.id}${SEP}${model.id}` }, model.name || model.id)
+            )
+          )
+        );
+      }
+      if (selectedModel) {
+        const match = findModel("", selectedModel);
+        if (match) value2 = `${match.provider}${SEP}${selectedModel}`;
+        else options.push(h("option", { key: "__stale", value: "" }, `${selectedModel}\uFF08${t("notAvailable")}\uFF09`));
+      }
+    }
+    const onChange = (event) => {
+      const raw = event.target.value;
+      if (selectedProvider) {
+        setDraft((currentDraft) => ({ ...currentDraft, "session.model": raw }));
+        setFailed(false);
+        return;
+      }
+      if (raw === "") {
+        setDraft((currentDraft) => ({ ...currentDraft, "session.model": "", "session.provider": "" }));
+        setFailed(false);
+        return;
+      }
+      const [provider, model] = raw.split(SEP);
+      setDraft((currentDraft) => ({ ...currentDraft, "session.provider": provider, "session.model": model }));
+      setFailed(false);
+    };
+    return h(
+      Field,
+      { label: t("model"), hint: selectedProvider ? t("modelHint") : t("modelHintGrouped") },
+      h("select", { value: value2, disabled, onChange, style: inputStyle }, ...options)
+    );
+  };
+  const effortField = () => {
+    const match = findModel(selectedProvider, selectedModel);
+    const advertised = match?.entry?.reasoning?.efforts;
+    const options = [["", t("followDefault")]];
+    if (Array.isArray(advertised) && advertised.length > 0) {
+      for (const effort of advertised) options.push([effort.id, effort.name || effort.id]);
+    } else {
+      for (const id of ["low", "medium", "high", "xhigh", "max"]) options.push([id, id]);
+    }
+    const currentEffort = String(current(["session", "reasoningEffort"], "") ?? "");
+    if (currentEffort && !options.some(([value2]) => value2 === currentEffort)) {
+      options.push([currentEffort, `${currentEffort}\uFF08${t("notAvailable")}\uFF09`]);
+    }
+    return h(
+      Field,
+      { label: t("reasoningEffort"), hint: Array.isArray(advertised) && advertised.length > 0 ? t("reasoningEffortHint") : t("reasoningEffortHintFallback") },
+      h(
+        "select",
+        {
+          value: currentEffort,
+          disabled,
+          onChange: (event) => edit(["session", "reasoningEffort"], event.target.value),
+          style: inputStyle
+        },
+        ...options.map(([value2, label]) => h("option", { key: value2, value: value2 }, label))
+      )
+    );
+  };
+  const presetField = () => {
+    if (!Array.isArray(presetRoster)) {
+      return catalogReady ? textField(["session", "agentPreset"], t("agentPreset"), t("agentPresetHint")) : loadingField(t("agentPreset"), t("agentPresetHint"));
+    }
+    const options = [["", t("followDefault")]];
+    for (const preset of presetRoster) {
+      const label = preset.name && preset.name !== preset.id ? `${preset.name}\uFF08${preset.id}\uFF09` : preset.id;
+      options.push([preset.id, preset.broken ? `${label} \u2014 ${t("presetBroken")}` : label]);
+    }
+    const currentPreset = String(current(["session", "agentPreset"], "") ?? "");
+    if (currentPreset && !presetRoster.some((preset) => preset.id === currentPreset)) {
+      options.push([currentPreset, `${currentPreset}\uFF08${t("notAvailable")}\uFF09`]);
+    }
+    return h(
+      Field,
+      { label: t("agentPreset"), hint: t("agentPresetHint") },
+      h(
+        "select",
+        {
+          value: currentPreset,
+          disabled,
+          onChange: (event) => edit(["session", "agentPreset"], event.target.value),
+          style: inputStyle
+        },
+        ...options.map(([value2, label]) => h("option", { key: value2, value: value2 }, label))
+      )
+    );
+  };
   const colorOptions = TEMPLATE_COLORS.map(([color, key]) => [color, key]);
   return h(
     "div",
@@ -527,16 +772,10 @@ function FeishuAgentBody({ state, mutate, t }) {
       Section,
       { title: t("session") },
       textField(["session", "workspace"], t("workspace"), t("workspaceHint"), { placeholder: "/home/me/Projects/foo" }),
-      textField(["session", "provider"], t("provider"), ""),
-      textField(["session", "model"], t("model"), t("modelHint")),
-      selectField(["session", "reasoningEffort"], t("reasoningEffort"), [
-        ["", "default"],
-        ["low", "low"],
-        ["medium", "medium"],
-        ["high", "high"],
-        ["max", "max"]
-      ], t("reasoningEffortHint")),
-      textField(["session", "agentPreset"], t("agentPreset"), t("agentPresetHint")),
+      providerField(),
+      modelField(),
+      effortField(),
+      presetField(),
       h(
         "div",
         { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
@@ -683,18 +922,33 @@ function PluginRowConfigPage(props) {
   }
   const form = props.form;
   if (!form) return null;
-  return h(PageBoundary, null, h(FeishuAgentBody, { state: form.state, mutate: form.mutate, t }));
+  const catalog = typeof props.useCatalog === "function" ? props.useCatalog((snapshot) => snapshot) : null;
+  return h(PageBoundary, null, h(FeishuAgentBody, {
+    state: form.state,
+    mutate: form.mutate,
+    t,
+    catalog,
+    loadCatalog: props.loadCatalog
+  }));
 }
 function SettingsSectionPage(props) {
   const t = typeof props.t === "function" ? props.t : (key) => key;
   const state = props.useConfig((snapshot) => snapshot);
-  return h(PageBoundary, null, h(FeishuAgentBody, { state, mutate: props.mutate, t }));
+  const catalog = props.useCatalog((snapshot) => snapshot);
+  return h(PageBoundary, null, h(FeishuAgentBody, {
+    state,
+    mutate: props.mutate,
+    t,
+    catalog,
+    loadCatalog: props.loadCatalog
+  }));
 }
 var index_default = {
-  inject: ["slots", "configForms", "locale"],
+  inject: ["slots", "configForms", "locale", "remote"],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), "feishu-agent: settings dictionaries");
     const form = ctx.configForms.get(ENTRY_ID);
+    const catalog = createCatalog(ctx);
     ctx.effect(
       () => ctx.configForms.whileServed(
         [ENTRY_ID],
@@ -704,7 +958,11 @@ var index_default = {
             {
               name: "plugins.row.config",
               key: `dsh-feishu-agent#${ENTRY_ID}`,
-              locale: NS
+              locale: NS,
+              inject: () => ({
+                hooks: { catalog: catalog.store },
+                loadCatalog: catalog.load
+              })
             },
             PluginRowConfigPage
           )
@@ -725,8 +983,9 @@ var index_default = {
               label: () => ctx.locale.resolveText({ zh: "\u98DE\u4E66 Agent", en: "Feishu agent" }),
               locale: NS,
               inject: () => ({
-                hooks: { config: form },
-                mutate: (ops) => form.mutate(ops)
+                hooks: { config: form, catalog: catalog.store },
+                mutate: (ops) => form.mutate(ops),
+                loadCatalog: catalog.load
               })
             },
             SettingsSectionPage
