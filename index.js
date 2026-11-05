@@ -20,7 +20,7 @@
  * @module dsh-feishu-agent
  */
 
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
@@ -103,6 +103,42 @@ export function apply(ctx, config) {
     });
 
   /**
+   * Record the bridge's observable state next to the conversation store.
+   *
+   * The plugin has no UI of its own on the Host side, so this file is what a
+   * support session (or the user) can read to tell "disconnected" apart from
+   * "connected but receiving nothing".
+   *
+   * @param {object} patch - fields to merge into the status document.
+   * @returns {Promise<void>}
+   */
+  const writeStatus = async (patch) => {
+    try {
+      await mkdir(storeDir, { recursive: true });
+      const file = join(storeDir, 'status.json');
+      let current = {};
+      try {
+        current = JSON.parse(await readFile(file, 'utf8'));
+      } catch {
+        current = {};
+      }
+      await writeFile(
+        file,
+        JSON.stringify({
+          ...current,
+          ...patch,
+          appId: credentialResolver(config.connection.appId.get()).slice(0, 8) + '…',
+          conversations: registry?.size ?? 0,
+          updatedAt: Date.now(),
+        }, null, 2),
+        'utf8',
+      );
+    } catch {
+      /* diagnostics never fail the bridge */
+    }
+  };
+
+  /**
    * Bring the bridge up: registry, then the long connection.
    *
    * Idempotent at every stage, which matters because the connection can be
@@ -170,6 +206,7 @@ export function apply(ctx, config) {
       await feishu.connect();
       liveCredentials = `${appId}\u0000${appSecret}`;
       startIdleSweeper();
+      await writeStatus({ connectedAt: Date.now() });
       log('info', `feishu-agent: connected (${registry.size} stored conversation(s))`);
     })().finally(() => {
       connectPromise = null;
@@ -208,6 +245,7 @@ export function apply(ctx, config) {
     if (disposed) return;
     if (!event?.chatId || !event?.senderOpenId) return;
     debug('feishu-agent: inbound %s type=%s mentionedBot=%s', event.messageId, event.messageType, event.mentionedBot);
+    void writeStatus({ lastEventAt: Date.now(), lastChatType: event.chatType, lastMessageType: event.messageType });
 
     const access = {
       mode: config.access.mode.get(),
