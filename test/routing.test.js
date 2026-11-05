@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import { ConversationManager } from '../lib/session/manager.js';
+import { SessionRegistry } from '../lib/session/registry.js';
+
+/** Config-shaped object backed by plain values. */
+function fakeConfig(values) {
+  return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, { get: () => value }]));
+}
+
+/** The two values a manager reads while routing replies. */
+function routingConfig() {
+  return fakeConfig({
+    updateIntervalMs: 900,
+    showTools: true,
+    showThinking: true,
+    toolsExpanded: false,
+    thinkingExpanded: false,
+    thinkingMaxChars: 1200,
+    toolMaxChars: 600,
+    runningTemplate: 'blue',
+    successTemplate: 'green',
+    partialTemplate: 'orange',
+    failedTemplate: 'red',
+    stoppedTemplate: 'grey',
+    showFooter: true,
+    template: 'ticket',
+    templateInline: '',
+    workspace: '',
+    idleTimeoutMin: 120,
+    maxSessions: 20,
+    provider: '',
+    model: '',
+    reasoningEffort: '',
+    agentPreset: '',
+    busyMode: 'steer',
+  });
+}
+
+/**
+ * Build a manager over a temporary registry and a fake Feishu client.
+ * @param {{ chatMode?: string }} [options] - the chat mode the client reports.
+ * @returns {Promise<{ manager: object, registry: object, warnings: string[], cleanup: () => Promise<void> }>}
+ */
+async function makeHarness({ chatMode = 'topic' } = {}) {
+  const directory = await mkdtemp(join(tmpdir(), 'feishu-agent-routing-'));
+  const registry = new SessionRegistry({ directory });
+  await registry.load();
+  const warnings = [];
+  const manager = new ConversationManager({
+    ctx: { get: () => undefined, on: () => () => {}, agents: {} },
+    config: {
+      session: routingConfig(),
+      card: routingConfig(),
+      attachments: fakeConfig({ enabled: false, directory: '.inbox', maxBytes: 1024 }),
+    },
+    registry,
+    storeDir: directory,
+    log: () => {},
+    warn: (message) => warnings.push(message),
+  });
+  manager.attachFeishu({ getChatMode: async () => chatMode });
+  return {
+    manager,
+    registry,
+    warnings,
+    cleanup: async () => {
+      await registry.flush();
+      await rm(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+test('a direct message is answered without a topic', async () => {
+  const { manager, cleanup } = await makeHarness();
+  try {
+    const routing = await manager.replyRouting({ chatType: 'p2p', chatId: 'oc_1', messageId: 'om_1' });
+    assert.deepEqual(routing, { replyTo: '', replyInThread: false });
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a message already inside a topic stays in it', async () => {
+  const { manager, cleanup } = await makeHarness({ chatMode: 'group' });
+  try {
+    const routing = await manager.replyRouting({
+      chatType: 'group',
+      chatId: 'oc_g',
+      messageId: 'om_1',
+      threadId: 'omt_1',
+    });
+    assert.equal(routing.replyTo, 'om_1');
+    assert.equal(routing.replyInThread, true);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a fresh @ in a topic group opens a topic', async () => {
+  const { manager, cleanup } = await makeHarness({ chatMode: 'topic' });
+  try {
+    const routing = await manager.replyRouting({ chatType: 'group', chatId: 'oc_g', messageId: 'om_1' });
+    assert.equal(routing.replyInThread, true);
+    assert.equal(routing.opensTopic, true);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a fresh @ in an ordinary group quotes instead of asking for a topic', async () => {
+  const { manager, cleanup } = await makeHarness({ chatMode: 'group' });
+  try {
+    const routing = await manager.replyRouting({ chatType: 'group', chatId: 'oc_g', messageId: 'om_1' });
+    assert.equal(routing.replyTo, 'om_1');
+    assert.equal(routing.replyInThread, false);
+    assert.equal(routing.opensTopic, false);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('an unreadable chat mode falls back to a plain reply', async () => {
+  const { manager, cleanup } = await makeHarness({ chatMode: '' });
+  try {
+    const routing = await manager.replyRouting({ chatType: 'group', chatId: 'oc_g', messageId: 'om_1' });
+    assert.equal(routing.replyInThread, false);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('the topic a reply opens takes over the conversation', async () => {
+  const { manager, registry, cleanup } = await makeHarness();
+  try {
+    registry.set({
+      key: 'root:oc_g:om_1',
+      sessionId: 'session-1',
+      kind: 'root',
+      chatId: 'oc_g',
+      ownerOpenId: 'ou_a',
+    });
+    manager.adoptTopic('root:oc_g:om_1', 'omt_new');
+
+    assert.equal(registry.get('root:oc_g:om_1'), undefined, 'the root key is gone');
+    const adopted = registry.get('thread:omt_new');
+    assert.ok(adopted, 'the topic key owns the session');
+    assert.equal(adopted.sessionId, 'session-1');
+    assert.equal(adopted.kind, 'thread');
+    assert.equal(adopted.threadId, 'omt_new');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a live agent follows its conversation to the new topic key', async () => {
+  const { manager, registry, cleanup } = await makeHarness();
+  try {
+    registry.set({ key: 'root:oc_g:om_1', sessionId: 'session-1', chatId: 'oc_g' });
+    const entry = { handle: {}, agent: { id: 'session-1' } };
+    manager.live.set('root:oc_g:om_1', entry);
+    manager.adoptTopic('root:oc_g:om_1', 'omt_new');
+    assert.equal(manager.live.get('root:oc_g:om_1'), undefined);
+    assert.equal(manager.live.get('thread:omt_new'), entry);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('a topic that already belongs to another session is not stolen', async () => {
+  const { manager, registry, warnings, cleanup } = await makeHarness();
+  try {
+    registry.set({ key: 'thread:omt_taken', sessionId: 'session-other', chatId: 'oc_g' });
+    registry.set({ key: 'root:oc_g:om_1', sessionId: 'session-1', chatId: 'oc_g' });
+    manager.adoptTopic('root:oc_g:om_1', 'omt_taken');
+    assert.equal(registry.get('thread:omt_taken').sessionId, 'session-other');
+    assert.ok(registry.get('root:oc_g:om_1'), 'the original binding is kept');
+    assert.equal(warnings.some((line) => line.includes('already belongs')), true);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('adopting twice for the same topic is a no-op', async () => {
+  const { manager, registry, cleanup } = await makeHarness();
+  try {
+    registry.set({ key: 'root:oc_g:om_1', sessionId: 'session-1', chatId: 'oc_g' });
+    manager.adoptTopic('root:oc_g:om_1', 'omt_new');
+    manager.adoptTopic('root:oc_g:om_1', 'omt_new');
+    assert.equal(registry.get('thread:omt_new').sessionId, 'session-1');
+  } finally {
+    await cleanup();
+  }
+});

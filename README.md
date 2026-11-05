@@ -8,7 +8,7 @@
 | --- | --- |
 | 长连接接入 | 用官方 SDK 的 WebSocket，不需要公网 IP、域名、反向代理，也不需要 Encrypt Key / Verification Token |
 | 私聊会话 | 一个用户一个会话。发 `/new` 开新会话，上下文留在 DSH 的会话日志里 |
-| 群聊会话 | @ 机器人开一条新会话并自动发到话题里；同一话题内的后续 @ 沿用同一个会话 |
+| 群聊会话 | **话题群**里 @ 机器人会开一条新话题并把会话绑定到该话题，话题内后续 @ 沿用同一会话；普通群不支持话题，退化为引用回复并各自成会话 |
 | 实时卡片 | 卡片先出现（蓝色 = 处理中），随执行推进就地更新：进度、可折叠的工具调用、可折叠的思考摘要、结论、灰色耗时/token 页脚 |
 | 结果上色 | 模型在回复末尾给出结构化结论后，卡片头变成 绿/橙/红（成功 / 部分结论 / 失败），停止为灰色 |
 | 会话级设置 | `/model`、`/thinking`、`/workspace`、`/preset`、`/verbose`、`/status`、`/stop`、`/new`、`/help` |
@@ -117,7 +117,7 @@ dsh plugin --profile <profile> add /path/to/dsh-feishu-agent
 ## 开发
 
 ```bash
-npm test              # 80 个单测（含 6 项真实渲染设置页），无网络无真实飞书凭据
+npm test              # 100 个单测（含真实渲染设置页），无网络无真实飞书凭据
 npm run build:client  # 重新打包设置页（改动 client/index.jsx 后）
 npm run check         # 语法检查
 ```

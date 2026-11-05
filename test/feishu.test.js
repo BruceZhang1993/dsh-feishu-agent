@@ -10,7 +10,8 @@ function fakeSdk() {
     calls.push({ name, payload });
     if (name === 'cardkit.v1.card.create') return { code: 0, data: { card_id: 'card_1' } };
     if (name === 'im.message.create') return { code: 0, data: { message_id: 'om_out' } };
-    if (name === 'im.message.reply') return { code: 0, data: { message_id: 'om_reply' } };
+    if (name === 'im.message.reply') return { code: 0, data: { message_id: 'om_reply', thread_id: 'omt_1' } };
+    if (name === 'im.chat.get') return { code: 0, data: { chat_mode: 'topic' } };
     return { code: 0, data: {} };
   };
   class Client {
@@ -24,6 +25,7 @@ function fakeSdk() {
         },
         image: { get: record('im.image.get') },
         file: { get: record('im.file.get') },
+        chat: { get: record('im.chat.get') },
       };
       this.cardkit = {
         v1: {
@@ -265,4 +267,33 @@ test('downloading a resource enforces the scope failure as a thrown error', asyn
   const client = new FeishuClient({ appId: 'a', appSecret: 'b', sdk });
   await client.connect();
   await assert.rejects(() => client.downloadResource('img_1', 'image'), /im:resource/);
+});
+
+
+test('a reply reports the topic it landed in', async () => {
+  const { sdk } = fakeSdk();
+  const client = new FeishuClient({ appId: 'a', appSecret: 'b', sdk });
+  await client.connect();
+  const sent = await client.sendMessage('oc_1', { text: 'hi', replyTo: 'om_1', replyInThread: true });
+  assert.equal(sent.messageId, 'om_reply');
+  assert.equal(sent.threadId, 'omt_1');
+});
+
+test('the chat mode is read once and cached', async () => {
+  const { sdk, calls } = fakeSdk();
+  const client = new FeishuClient({ appId: 'a', appSecret: 'b', sdk });
+  await client.connect();
+  assert.equal(await client.getChatMode('oc_1'), 'topic');
+  assert.equal(await client.getChatMode('oc_1'), 'topic');
+  assert.equal(calls.filter((call) => call.name === 'im.chat.get').length, 1);
+});
+
+test('an unreadable chat mode degrades to empty instead of throwing', async () => {
+  const { sdk } = fakeSdk();
+  const client = new FeishuClient({ appId: 'a', appSecret: 'b', sdk });
+  await client.connect();
+  client.client.im.chat.get = async () => {
+    throw new Error('permission denied: im:chat:readonly');
+  };
+  assert.equal(await client.getChatMode('oc_denied'), '');
 });
