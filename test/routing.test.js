@@ -393,3 +393,42 @@ test('conversation facts go to prompt context, not into the transcript', async (
     await cleanup();
   }
 });
+
+
+test('the card convention is registered per agent, never deployment-wide', async () => {
+  const { manager, cleanup } = await makeHarness();
+  try {
+    const sections = [];
+    const contexts = [];
+    manager.replyConvention = () => '## 飞书卡片回复约定';
+    manager.registerContext(
+      {
+        get: (name) =>
+          name === 'systemPrompt'
+            ? {
+                context: (contribution) => {
+                  contexts.push(contribution);
+                  return () => {};
+                },
+                section: (contribution) => {
+                  sections.push(contribution);
+                  return () => {};
+                },
+                getContextOrder: () => 210,
+                getSectionOrder: () => 500,
+              }
+            : undefined,
+        effect: (fn) => fn(),
+      },
+      { text: '' },
+    );
+
+    // The convention reaches only this agent's prompt.
+    assert.equal(sections.length, 1);
+    assert.equal(sections[0].name, 'feishu-agent:reply-convention');
+    assert.match(sections[0].text, /飞书卡片回复约定/);
+    assert.equal(contexts.length, 1);
+  } finally {
+    await cleanup();
+  }
+});

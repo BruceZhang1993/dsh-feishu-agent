@@ -168,7 +168,7 @@ export function apply(ctx, config) {
         registry = new SessionRegistry({ directory: storeDir, warn });
         await registry.load();
 
-        conversations = new ConversationManager({ ctx, config, registry, storeDir, log, warn });
+        conversations = new ConversationManager({ ctx, config, registry, storeDir, log, warn, replyConvention });
         await conversations.load();
 
         approvals = new ApprovalBridge({
@@ -532,16 +532,10 @@ export function apply(ctx, config) {
   });
 
   // Tell the model how to end a turn so the card can colour itself.
-  ctx.inject(['systemPrompt'], (promptCtx) => {
-    promptCtx.effect(
-      () => promptCtx.systemPrompt.section({
-        name: PROMPT_SECTION,
-        order: promptCtx.systemPrompt.getSectionOrder('STRUCTURED_OUTPUT') + 1,
-        text: replyConvention(),
-      }),
-      'feishu-agent: reply convention',
-    );
-  });
+  // The reply convention is registered per Agent by the manager, not here:
+  // this context is the whole deployment, and a global section would tell every
+  // session — including the ones in the browser UI — to end replies with a card
+  // block that only Feishu renders.
 
   // Publish the bridge as a service so other plugins can reach it. `provide`
   // registers the slot on this fiber; `ctx.set` alone only overwrites a slot

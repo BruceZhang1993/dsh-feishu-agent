@@ -118,7 +118,7 @@ dsh plugin --profile <profile> add /path/to/dsh-feishu-agent
 ## 开发
 
 ```bash
-npm test              # 107 个单测（含真实渲染设置页），无网络无真实飞书凭据
+npm test              # 109 个单测（含真实渲染设置页），无网络无真实飞书凭据
 npm run build:client  # 重新打包设置页（改动 client/index.jsx 后）
 npm run check         # 语法检查
 ```
