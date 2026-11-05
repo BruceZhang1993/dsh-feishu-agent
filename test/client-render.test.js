@@ -335,6 +335,15 @@ test('a store whose subscribe is a prototype method using this still works', asy
   assert.match(html, /Model pool/);
 });
 
+test('the plugin declares the Remote namespaces it reads', async () => {
+  const plugin = await loadClientPlugin();
+  // These are per-namespace services, not fields of the `remote` container:
+  // omitting them makes every catalog lookup throw at runtime.
+  for (const dependency of ['remote', 'remote.session', 'remote.agentPresets']) {
+    assert.ok(plugin.inject.includes(dependency), `inject must declare ${dependency}`);
+  }
+});
+
 test('selectors render even when the seat delivers no inject face at all', async () => {
   const plugin = await loadClientPlugin();
   const form = snapshotStore(formSnapshot(defaultValues()));

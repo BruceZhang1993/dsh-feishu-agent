@@ -393,15 +393,15 @@ function createStore(initial) {
     }
   };
 }
-function createCatalog() {
+function createCatalog({ models, presets }) {
   const store = createStore({ status: "idle", models: null, presets: null, error: null });
-  const faces = { models: null, presets: null };
+  const faces = { models, presets };
   let inflight = null;
   const call = async (kind, method) => {
     try {
       const target = faces[kind];
       const fn = target?.[method];
-      if (typeof fn !== "function") return { ok: false, reason: `${method} unavailable` };
+      if (typeof fn !== "function") return { ok: false, reason: `${kind} has no ${method}` };
       const response = await fn.call(target);
       if (response && response.ok === false) {
         return { ok: false, reason: `${response.error?.code ?? "error"}: ${response.error?.message ?? ""}` };
@@ -415,12 +415,12 @@ function createCatalog() {
     if (inflight) return inflight;
     if (store.getSnapshot().status === "ready") return Promise.resolve();
     store.set({ ...store.getSnapshot(), status: "loading", error: null });
-    inflight = Promise.all([call("models", "modelCatalog"), call("presets", "list")]).then(([models, presets]) => {
-      const failures = [models, presets].filter((entry) => !entry.ok).map((entry) => entry.reason);
+    inflight = Promise.all([call("models", "modelCatalog"), call("presets", "list")]).then(([modelsResult, presetsResult]) => {
+      const failures = [modelsResult, presetsResult].filter((entry) => !entry.ok).map((entry) => entry.reason);
       store.set({
         status: "ready",
-        models: models.ok ? models.value : null,
-        presets: presets.ok ? presets.value?.presets ?? null : null,
+        models: modelsResult.ok ? modelsResult.value : null,
+        presets: presetsResult.ok ? presetsResult.value?.presets ?? null : null,
         error: failures.length > 0 ? failures.join("; ") : null
       });
     }).finally(() => {
@@ -428,14 +428,7 @@ function createCatalog() {
     });
     return inflight;
   };
-  const attach = (kind, face) => {
-    if (faces[kind] === face) return;
-    faces[kind] = face;
-    const current = store.getSnapshot();
-    if (current.status === "ready") store.set({ ...current, status: "idle", error: null });
-    if (face) queueMicrotask(() => void load());
-  };
-  return { store, load, attach };
+  return { store, load };
 }
 var PageBoundary = class extends import_react.default.Component {
   constructor(props) {
@@ -1018,21 +1011,19 @@ function SettingsSectionPage(props) {
   }));
 }
 var index_default = {
-  inject: ["slots", "configForms", "locale"],
+  // `remote` and its two namespaces are separate Cordis services: the container
+  // alone cannot read a namespace, and a runtime ctx.inject never resolves one.
+  // Both namespaces ship with the web-app bundle, so they are static deps here.
+  inject: ["slots", "configForms", "locale", "remote", "remote.session", "remote.agentPresets"],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), "feishu-agent: settings dictionaries");
     const form = ctx.configForms.get(ENTRY_ID);
-    const catalog = createCatalog();
+    const catalog = createCatalog({
+      models: ctx.remote.session,
+      presets: ctx.remote.agentPresets
+    });
     pluginSources.form = form;
     pluginSources.catalog = catalog;
-    ctx.inject(["remote.session"], (remoteCtx) => {
-      catalog.attach("models", remoteCtx.remote.session);
-      return () => catalog.attach("models", null);
-    });
-    ctx.inject(["remote.agentPresets"], (remoteCtx) => {
-      catalog.attach("presets", remoteCtx.remote.agentPresets);
-      return () => catalog.attach("presets", null);
-    });
     ctx.effect(
       () => ctx.configForms.whileServed(
         [ENTRY_ID],
