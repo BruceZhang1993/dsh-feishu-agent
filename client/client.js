@@ -327,6 +327,51 @@ function Section({ title, children }) {
     children
   );
 }
+var EMPTY_STORE = { getSnapshot: () => null, subscribe: () => () => {
+} };
+function useStoreSnapshot(store) {
+  const source = store ?? EMPTY_STORE;
+  return import_react.default.useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
+}
+function usePageSources(props) {
+  const configStore = props.configForm ?? null;
+  const catalogStore = props.catalogStore ?? null;
+  const subscribedState = useStoreSnapshot(configStore);
+  const subscribedCatalog = useStoreSnapshot(catalogStore);
+  const [fallbackState, setFallbackState] = import_react.default.useState(
+    () => configStore ? null : typeof props.peekConfig === "function" ? props.peekConfig() : null
+  );
+  const [fallbackCatalog, setFallbackCatalog] = import_react.default.useState(
+    () => catalogStore ? null : typeof props.peekCatalog === "function" ? props.peekCatalog() : null
+  );
+  import_react.default.useEffect(() => {
+    if (configStore) return;
+    if (typeof props.peekConfig === "function") setFallbackState(props.peekConfig());
+  }, [configStore]);
+  import_react.default.useEffect(() => {
+    if (catalogStore) return;
+    if (typeof props.loadCatalog !== "function") return;
+    let cancelled = false;
+    Promise.resolve(props.loadCatalog()).then(
+      () => {
+        if (!cancelled && typeof props.peekCatalog === "function") setFallbackCatalog(props.peekCatalog());
+      },
+      () => {
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [catalogStore]);
+  const refresh = import_react.default.useCallback(() => {
+    if (typeof props.peekConfig === "function") setFallbackState(props.peekConfig());
+  }, []);
+  return {
+    state: subscribedState ?? fallbackState,
+    catalog: subscribedCatalog ?? fallbackCatalog,
+    refresh
+  };
+}
 function createStore(initial) {
   let value = initial;
   const listeners = /* @__PURE__ */ new Set();
@@ -401,7 +446,7 @@ var PageBoundary = class extends import_react.default.Component {
     return this.props.children;
   }
 };
-function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog }) {
+function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
   const [advanced, setAdvanced] = import_react.default.useState(false);
   const [draft, setDraft] = import_react.default.useState({});
   const [busy, setBusy] = import_react.default.useState(false);
@@ -447,6 +492,7 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog }) {
       if (accepted) {
         setDraft({});
         setSavedAt(Date.now());
+        if (typeof onSaved === "function") onSaved();
       } else {
         setFailed(true);
       }
@@ -509,8 +555,8 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog }) {
       ...options.map(([optionValue, optionLabel]) => h("option", { key: optionValue, value: optionValue }, t(optionLabel)))
     )
   );
-  const modelCatalog = catalog?.value?.models ?? null;
-  const presetRoster = catalog?.value?.presets ?? null;
+  const modelCatalog = catalog?.models ?? null;
+  const presetRoster = catalog?.presets ?? null;
   const hasCatalog = catalog !== null && catalog !== void 0;
   const catalogReady = !hasCatalog || catalog.status === "ready";
   const loadingField = (label, hint) => h(
@@ -917,32 +963,38 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog }) {
 }
 function PluginRowConfigPage(props) {
   const t = typeof props.t === "function" ? props.t : (key) => key;
+  const form = props.form;
+  const { state, catalog, refresh } = usePageSources(props);
   if (props.view === "summary") {
     return h("div", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("description"));
   }
-  const form = props.form;
-  if (!form) return null;
-  const catalog = typeof props.useCatalog === "function" ? props.useCatalog((snapshot) => snapshot) : null;
+  const resolvedState = state ?? (form ? form.state : null);
+  const mutate = typeof props.mutate === "function" ? props.mutate : form?.mutate;
+  if (!resolvedState || typeof mutate !== "function") {
+    return h("div", { style: { padding: 16, fontSize: 13, color: "var(--dsw-alias-label-secondary)" } }, t("unavailable"));
+  }
   return h(PageBoundary, null, h(FeishuAgentBody, {
-    state: form.state,
-    mutate: form.mutate,
+    state: resolvedState,
+    mutate,
     t,
     catalog,
-    loadCatalog: props.loadCatalog
+    loadCatalog: props.loadCatalog,
+    onSaved: refresh
   }));
 }
 function SettingsSectionPage(props) {
   const t = typeof props.t === "function" ? props.t : (key) => key;
-  const useConfig = typeof props.useConfig === "function" ? props.useConfig : () => null;
-  const useCatalog = typeof props.useCatalog === "function" ? props.useCatalog : () => null;
-  const state = useConfig((snapshot) => snapshot);
-  const catalog = useCatalog((snapshot) => snapshot);
+  const { state, catalog, refresh } = usePageSources(props);
+  if (!state || typeof props.mutate !== "function") {
+    return h("div", { style: { padding: 16, fontSize: 13, color: "var(--dsw-alias-label-secondary)" } }, t("unavailable"));
+  }
   return h(PageBoundary, null, h(FeishuAgentBody, {
     state,
     mutate: props.mutate,
     t,
     catalog,
-    loadCatalog: props.loadCatalog
+    loadCatalog: props.loadCatalog,
+    onSaved: refresh
   }));
 }
 var index_default = {
@@ -962,8 +1014,12 @@ var index_default = {
               key: `dsh-feishu-agent#${ENTRY_ID}`,
               locale: NS,
               inject: () => ({
-                hooks: { catalog: catalog.store },
-                loadCatalog: catalog.load
+                configForm: form,
+                peekConfig: () => form.getSnapshot(),
+                catalogStore: catalog.store,
+                peekCatalog: () => catalog.store.getSnapshot(),
+                loadCatalog: catalog.load,
+                mutate: (ops) => form.mutate(ops)
               })
             },
             PluginRowConfigPage
@@ -985,9 +1041,12 @@ var index_default = {
               label: () => ctx.locale.resolveText({ zh: "\u98DE\u4E66 Agent", en: "Feishu agent" }),
               locale: NS,
               inject: () => ({
-                hooks: { config: form, catalog: catalog.store },
-                mutate: (ops) => form.mutate(ops),
-                loadCatalog: catalog.load
+                configForm: form,
+                peekConfig: () => form.getSnapshot(),
+                catalogStore: catalog.store,
+                peekCatalog: () => catalog.store.getSnapshot(),
+                loadCatalog: catalog.load,
+                mutate: (ops) => form.mutate(ops)
               })
             },
             SettingsSectionPage
@@ -999,6 +1058,6 @@ var index_default = {
   }
 };
 
-    return module.exports;
+    return module.exports.default ?? module.exports;
   }
 });

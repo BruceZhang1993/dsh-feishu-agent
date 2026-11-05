@@ -344,6 +344,83 @@ function Section({ title, children }) {
   );
 }
 
+/** Stable no-op store, so the snapshot hook is always called unconditionally. */
+const EMPTY_STORE = { getSnapshot: () => null, subscribe: () => () => {} };
+
+/**
+ * Subscribe to any `{ getSnapshot, subscribe }` source.
+ *
+ * Deliberately plain React rather than the slot's synthesized `hooks`
+ * compartment: the two configuration seats do not necessarily deliver that
+ * compartment, and a page whose entire form depends on it would silently fall
+ * back to raw text inputs. Both sources this page needs — the settings form and
+ * the catalog — already expose exactly this interface.
+ *
+ * @param {{ getSnapshot: () => unknown, subscribe: (fn: () => void) => () => void } | null | undefined} store - the source.
+ * @returns {unknown} the current snapshot.
+ */
+function useStoreSnapshot(store) {
+  const source = store ?? EMPTY_STORE;
+  return React.useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
+}
+
+/**
+ * Resolve the page's two data sources, whether or not the slot delivers
+ * subscribable stores.
+ *
+ * The seats differ in what they hand a component, and an entry's `inject` face
+ * is not guaranteed to arrive on every seat. Subscribing when a store exists
+ * keeps the page live; falling back to a one-shot read keeps it correct rather
+ * than blank or silently degraded to raw text inputs.
+ *
+ * @param {object} props - composed slot props.
+ * @returns {{ state: object|null, catalog: object|null, refresh: () => void }} resolved sources.
+ */
+function usePageSources(props) {
+  const configStore = props.configForm ?? null;
+  const catalogStore = props.catalogStore ?? null;
+  const subscribedState = useStoreSnapshot(configStore);
+  const subscribedCatalog = useStoreSnapshot(catalogStore);
+  // Seeded lazily during render, so a seat that delivers no store still paints
+  // real values on the first frame instead of an empty page.
+  const [fallbackState, setFallbackState] = React.useState(() =>
+    configStore ? null : typeof props.peekConfig === 'function' ? props.peekConfig() : null,
+  );
+  const [fallbackCatalog, setFallbackCatalog] = React.useState(() =>
+    catalogStore ? null : typeof props.peekCatalog === 'function' ? props.peekCatalog() : null,
+  );
+
+  React.useEffect(() => {
+    if (configStore) return;
+    if (typeof props.peekConfig === 'function') setFallbackState(props.peekConfig());
+  }, [configStore]);
+
+  React.useEffect(() => {
+    if (catalogStore) return;
+    if (typeof props.loadCatalog !== 'function') return;
+    let cancelled = false;
+    Promise.resolve(props.loadCatalog()).then(
+      () => {
+        if (!cancelled && typeof props.peekCatalog === 'function') setFallbackCatalog(props.peekCatalog());
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [catalogStore]);
+
+  const refresh = React.useCallback(() => {
+    if (typeof props.peekConfig === 'function') setFallbackState(props.peekConfig());
+  }, []);
+
+  return {
+    state: subscribedState ?? fallbackState,
+    catalog: subscribedCatalog ?? fallbackCatalog,
+    refresh,
+  };
+}
+
 /**
  * Minimal snapshot store: the shape a slot `hooks` compartment expects.
  * @param {object} initial - initial snapshot.
@@ -474,7 +551,8 @@ class PageBoundary extends React.Component {
  * @param {(key: string) => string} props.t - locale lookup.
  * @returns {object|null} React element.
  */
-function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog }) {
+function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
+  // `state`/`catalog` are resolved by the caller from plain store props.
   const [advanced, setAdvanced] = React.useState(false);
   const [draft, setDraft] = React.useState({});
   const [busy, setBusy] = React.useState(false);
@@ -540,6 +618,7 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog }) {
       if (accepted) {
         setDraft({});
         setSavedAt(Date.now());
+        if (typeof onSaved === 'function') onSaved();
       } else {
         setFailed(true);
       }
@@ -653,8 +732,10 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog }) {
   // (for example a deployment without the session Remote), each field degrades
   // to a plain text input instead of disappearing.
 
-  const modelCatalog = catalog?.value?.models ?? null;
-  const presetRoster = catalog?.value?.presets ?? null;
+  // The catalog store's snapshot is `{ status, models, presets, error }` — the
+  // Remote's payloads, not a settings-form snapshot with a `value` wrapper.
+  const modelCatalog = catalog?.models ?? null;
+  const presetRoster = catalog?.presets ?? null;
   // Three states matter: no catalog face at all (this seat did not receive the
   // hook, so fall back to text), a catalog that has not arrived yet (show a
   // disabled placeholder), and a loaded catalog (offer real choices).
@@ -1132,18 +1213,24 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog }) {
  */
 function PluginRowConfigPage(props) {
   const t = typeof props.t === 'function' ? props.t : (key) => key;
+  const form = props.form;
+  const { state, catalog, refresh } = usePageSources(props);
   if (props.view === 'summary') {
     return h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, t('description'));
   }
-  const form = props.form;
-  if (!form) return null;
-  const catalog = typeof props.useCatalog === 'function' ? props.useCatalog((snapshot) => snapshot) : null;
+  // Without the injected form, fall back to the owner-supplied snapshot pair.
+  const resolvedState = state ?? (form ? form.state : null);
+  const mutate = typeof props.mutate === 'function' ? props.mutate : form?.mutate;
+  if (!resolvedState || typeof mutate !== 'function') {
+    return h('div', { style: { padding: 16, fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } }, t('unavailable'));
+  }
   return h(PageBoundary, null, h(FeishuAgentBody, {
-    state: form.state,
-    mutate: form.mutate,
+    state: resolvedState,
+    mutate,
     t,
     catalog,
     loadCatalog: props.loadCatalog,
+    onSaved: refresh,
   }));
 }
 
@@ -1159,19 +1246,17 @@ function PluginRowConfigPage(props) {
  */
 function SettingsSectionPage(props) {
   const t = typeof props.t === 'function' ? props.t : (key) => key;
-  // The hooks compartment is synthesized from the entry's `inject.hooks`; guard
-  // the lookup so a registration that failed to carry one leaves the page
-  // readable instead of throwing on first render.
-  const useConfig = typeof props.useConfig === 'function' ? props.useConfig : () => null;
-  const useCatalog = typeof props.useCatalog === 'function' ? props.useCatalog : () => null;
-  const state = useConfig((snapshot) => snapshot);
-  const catalog = useCatalog((snapshot) => snapshot);
+  const { state, catalog, refresh } = usePageSources(props);
+  if (!state || typeof props.mutate !== 'function') {
+    return h('div', { style: { padding: 16, fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } }, t('unavailable'));
+  }
   return h(PageBoundary, null, h(FeishuAgentBody, {
     state,
     mutate: props.mutate,
     t,
     catalog,
     loadCatalog: props.loadCatalog,
+    onSaved: refresh,
   }));
 }
 
@@ -1193,8 +1278,12 @@ export default {
                 key: `dsh-feishu-agent#${ENTRY_ID}`,
                 locale: NS,
                 inject: () => ({
-                  hooks: { catalog: catalog.store },
+                  configForm: form,
+                  peekConfig: () => form.getSnapshot(),
+                  catalogStore: catalog.store,
+                  peekCatalog: () => catalog.store.getSnapshot(),
                   loadCatalog: catalog.load,
+                  mutate: (ops) => form.mutate(ops),
                 }),
               },
               PluginRowConfigPage,
@@ -1218,9 +1307,12 @@ export default {
                 label: () => ctx.locale.resolveText({ zh: '飞书 Agent', en: 'Feishu agent' }),
                 locale: NS,
                 inject: () => ({
-                  hooks: { config: form, catalog: catalog.store },
-                  mutate: (ops) => form.mutate(ops),
+                  configForm: form,
+                  peekConfig: () => form.getSnapshot(),
+                  catalogStore: catalog.store,
+                  peekCatalog: () => catalog.store.getSnapshot(),
                   loadCatalog: catalog.load,
+                  mutate: (ops) => form.mutate(ops),
                 }),
               },
               SettingsSectionPage,

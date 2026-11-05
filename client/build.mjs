@@ -42,13 +42,20 @@ const result = await build({
 const bundled = result.outputFiles?.[0]?.text;
 if (!bundled) throw new Error('esbuild produced no client bundle');
 
+// esbuild's CJS transform of an ESM default export yields a module namespace
+// holding the plugin under "default". The Harness loader expects the plugin
+// object itself, so the wrapper unwraps it rather than leaving the shape to
+// interop guesswork.
+const unwrap = ['    return module.exports;'].join('\n')
+  .replace('module.exports', 'module.exports.default ?? module.exports');
+
 const wrapped = `window.__ModuleLoader__.load({
   id: ${JSON.stringify(loaderId)},
   factory: (require) => {
     var module = { exports: {} };
     var exports = module.exports;
 ${bundled}
-    return module.exports;
+${unwrap}
   }
 });
 `;
