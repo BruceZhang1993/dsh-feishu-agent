@@ -301,6 +301,30 @@ test('the context block names the conversation without inventing facts', () => {
   assert.match(text, /单次排查限 20 分钟/);
 });
 
+test('the block says where the reply lands, so the agent knows what carries over', () => {
+  const firstInTopicGroup = feishuContextText({
+    event: { chatType: 'group', chatId: 'oc_t', senderOpenId: 'ou_a' },
+    chatMode: 'topic',
+    chatName: '工单群',
+  });
+  assert.match(firstInTopicGroup, /开启一个新话题/);
+
+  const plainGroup = feishuContextText({
+    event: { chatType: 'group', chatId: 'oc_g', senderOpenId: 'ou_a' },
+    chatMode: 'group',
+  });
+  assert.match(plainGroup, /没有话题上下文/);
+
+  const insideTopic = feishuContextText({
+    event: { chatType: 'group', chatId: 'oc_t', threadId: 'omt_9', senderOpenId: 'ou_b' },
+    chatMode: 'topic',
+  });
+  assert.match(insideTopic, /话题 ID：omt_9/);
+  // Inside a topic the routing already exists, so neither paragraph applies.
+  assert.doesNotMatch(insideTopic, /开启一个新话题/);
+  assert.doesNotMatch(insideTopic, /没有话题上下文/);
+});
+
 test('a direct message omits the group-visibility warning and unknown fields', () => {
   const text = feishuContextText({
     event: { chatType: 'p2p', chatId: 'oc_1', senderOpenId: 'ou_a' },
