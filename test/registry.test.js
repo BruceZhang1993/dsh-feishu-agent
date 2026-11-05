@@ -1,10 +1,39 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
 import { SessionRegistry, checkAccess, conversationKeyFor } from '../lib/session/registry.js';
+
+/**
+ * Run one test body against a fresh temporary directory.
+ *
+ * Every registry schedules asynchronous writes, so the helper flushes each
+ * registry the body created before deleting the directory; removing it earlier
+ * races the writer and produces a spurious ENOTEMPTY.
+ *
+ * @param {(context: { directory: string, make: () => Promise<SessionRegistry> }) => Promise<void>} body - the test.
+ * @returns {Promise<void>}
+ */
+async function withDirectory(body) {
+  const directory = await mkdtemp(join(tmpdir(), 'feishu-agent-'));
+  const created = [];
+  try {
+    await body({
+      directory,
+      async make(options = {}) {
+        const registry = new SessionRegistry({ directory, ...options });
+        created.push(registry);
+        await registry.load();
+        return registry;
+      },
+    });
+  } finally {
+    for (const registry of created) await registry.flush();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
 
 test('a private chat is keyed by sender, so one user is one conversation', () => {
   const first = conversationKeyFor({ chatType: 'p2p', chatId: 'oc_1', senderOpenId: 'ou_a', messageId: 'om_1' });
@@ -69,10 +98,8 @@ test('allowlist mode admits a listed group regardless of sender', () => {
 });
 
 test('bindings survive a reload, so a restart resumes the same session', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'feishu-agent-'));
-  try {
-    const first = new SessionRegistry({ directory });
-    await first.load();
+  await withDirectory(async ({ make }) => {
+    const first = await make();
     first.set({
       key: 'p2p:ou_a',
       sessionId: 'session-1',
@@ -90,68 +117,51 @@ test('bindings survive a reload, so a restart resumes the same session', async (
     });
     await first.flush();
 
-    const second = new SessionRegistry({ directory });
-    await second.load();
+    const second = await make();
     const restored = second.get('p2p:ou_a');
     assert.equal(restored.sessionId, 'session-1');
     assert.equal(restored.model, 'deepseek-v4.1-flash');
     assert.equal(restored.reasoningEffort, 'high');
     assert.equal(restored.agentPreset, 'ptc');
     assert.equal(restored.turnCount, 3);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test('a corrupt store degrades to empty instead of crashing the bridge', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'feishu-agent-'));
-  try {
+  await withDirectory(async ({ directory }) => {
     const warnings = [];
-    const registry = new SessionRegistry({ directory, warn: (message) => warnings.push(message) });
-    const { writeFile, mkdir } = await import('node:fs/promises');
-    await mkdir(directory, { recursive: true });
     await writeFile(join(directory, 'sessions.json'), '{not json', 'utf8');
+    const registry = new SessionRegistry({ directory, warn: (message) => warnings.push(message) });
     await registry.load();
     assert.equal(registry.size, 0);
     assert.equal(warnings.length, 1);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+    await registry.flush();
+  });
 });
 
 test('the idle sweep releases only conversations past the limit', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'feishu-agent-'));
-  try {
-    const registry = new SessionRegistry({ directory });
-    await registry.load();
+  await withDirectory(async ({ make }) => {
+    const registry = await make();
     const now = 10_000_000;
     registry.set({ key: 'old', sessionId: 's1', lastActiveAt: now - 3 * 60 * 60 * 1000 });
     registry.set({ key: 'new', sessionId: 's2', lastActiveAt: now - 60_000 });
     const dropped = registry.sweep(120, now);
     assert.deepEqual(dropped.map((binding) => binding.key), ['old']);
     assert.equal(registry.get('new').sessionId, 's2');
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test('an idle timeout of zero disables the sweep', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'feishu-agent-'));
-  try {
-    const registry = new SessionRegistry({ directory });
-    await registry.load();
+  await withDirectory(async ({ make }) => {
+    const registry = await make();
     registry.set({ key: 'old', sessionId: 's1', lastActiveAt: 0 });
     assert.deepEqual(registry.sweep(0, Number.MAX_SAFE_INTEGER), []);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test('evicting the oldest frees exactly one slot and keeps the newest', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'feishu-agent-'));
-  try {
-    const registry = new SessionRegistry({ directory });
-    await registry.load();
+  await withDirectory(async ({ make }) => {
+    const registry = await make();
     registry.set({ key: 'a', sessionId: 's1', lastActiveAt: 100 });
     registry.set({ key: 'b', sessionId: 's2', lastActiveAt: 300 });
     registry.set({ key: 'c', sessionId: 's3', lastActiveAt: 200 });
@@ -160,16 +170,12 @@ test('evicting the oldest frees exactly one slot and keeps the newest', async ()
     assert.equal(registry.size, 2);
     assert.ok(registry.get('b'));
     assert.ok(registry.get('c'));
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test('the store file is written atomically enough to always parse', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'feishu-agent-'));
-  try {
-    const registry = new SessionRegistry({ directory });
-    await registry.load();
+  await withDirectory(async ({ directory, make }) => {
+    const registry = await make();
     for (let index = 0; index < 20; index += 1) {
       registry.set({ key: `k${index}`, sessionId: `s${index}` });
     }
@@ -178,7 +184,28 @@ test('the store file is written atomically enough to always parse', async () => 
     const parsed = JSON.parse(raw);
     assert.equal(parsed.version, 1);
     assert.equal(parsed.bindings.length, 20);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
+});
+
+test('a failed write is reported and leaves the previous file readable', async () => {
+  await withDirectory(async ({ directory, make }) => {
+    const registry = await make();
+    registry.set({ key: 'a', sessionId: 's1' });
+    await registry.flush();
+    const before = JSON.parse(await readFile(join(directory, 'sessions.json'), 'utf8'));
+
+    // Making the directory read-only makes the temp-file write fail.
+    const { chmod } = await import('node:fs/promises');
+    await chmod(directory, 0o500);
+    try {
+      registry.set({ key: 'b', sessionId: 's2' });
+      await registry.flush();
+    } finally {
+      await chmod(directory, 0o700);
+    }
+    const after = JSON.parse(await readFile(join(directory, 'sessions.json'), 'utf8'));
+    assert.equal(after.bindings.length, before.bindings.length);
+    // The in-memory map still holds the change: persistence failure is not data loss.
+    assert.equal(registry.get('b').sessionId, 's2');
+  });
 });

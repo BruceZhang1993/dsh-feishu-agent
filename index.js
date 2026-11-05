@@ -76,7 +76,8 @@ export function apply(ctx, config) {
   /** @type {ApprovalBridge|null} */
   let approvals = null;
   let connectPromise = null;
-  let connectedOnce = false;
+  /** Credentials the live socket was opened with, so a change can be detected. */
+  let liveCredentials = '';
   let disposed = false;
   let idleTimer = null;
 
@@ -103,12 +104,16 @@ export function apply(ctx, config) {
 
   /**
    * Bring the bridge up: registry, then the long connection.
-   * Safe to call repeatedly; only the first call connects.
+   *
+   * Idempotent at every stage, which matters because the connection can be
+   * retried after a transient failure: the event subscriptions and the approval
+   * waterfall are mounted once, and a retry only re-attempts the socket.
    *
    * @returns {Promise<void>}
    */
   const start = async () => {
-    if (disposed || connectPromise) return connectPromise ?? undefined;
+    if (disposed) return;
+    if (connectPromise) return connectPromise;
     connectPromise = (async () => {
       const appId = credentialResolver(config.connection.appId.get());
       const appSecret = credentialResolver(config.connection.appSecret.get());
@@ -120,10 +125,29 @@ export function apply(ctx, config) {
         return;
       }
 
-      await mkdir(storeDir, { recursive: true });
-      registry = new SessionRegistry({ directory: storeDir, warn });
-      await registry.load();
+      // A previous attempt may have built the session layer and then failed at
+      // the socket; reuse it rather than double-subscribing.
+      if (!conversations) {
+        await mkdir(storeDir, { recursive: true });
+        registry = new SessionRegistry({ directory: storeDir, warn });
+        await registry.load();
 
+        conversations = new ConversationManager({ ctx, config, registry, storeDir, log, warn });
+        await conversations.load();
+
+        approvals = new ApprovalBridge({
+          ctx,
+          config,
+          registry,
+          send: (chatId, card) => sendCardTo(chatId, card),
+          log,
+          warn,
+        });
+        approvals.mount();
+        conversations.attachApprovals(approvals);
+      }
+
+      await feishu?.dispose();
       feishu = new FeishuClient({
         appId,
         appSecret,
@@ -131,29 +155,6 @@ export function apply(ctx, config) {
         logLevel: config.connection.logLevel.get(),
         log: (level, message) => log(level, message),
       });
-
-      conversations = new ConversationManager({
-        ctx,
-        config,
-        registry,
-        storeDir,
-        log,
-        warn,
-      });
-      conversations.attachFeishu(feishu);
-      await conversations.load();
-
-      approvals = new ApprovalBridge({
-        ctx,
-        config,
-        registry,
-        send: (chatId, card) => sendCardTo(chatId, card),
-        log,
-        warn,
-      });
-      approvals.mount();
-      conversations.attachApprovals(approvals);
-
       feishu.on('message', (event) => {
         void handleInbound(event).catch((error) => {
           log('error', `feishu-agent: inbound failed: ${error?.message ?? error}`);
@@ -164,9 +165,10 @@ export function apply(ctx, config) {
           log('warn', `feishu-agent: card callback failed: ${error?.message ?? error}`);
         });
       });
+      conversations.attachFeishu(feishu);
 
       await feishu.connect();
-      connectedOnce = true;
+      liveCredentials = `${appId}\u0000${appSecret}`;
       startIdleSweeper();
       log('info', `feishu-agent: connected (${registry.size} stored conversation(s))`);
     })().finally(() => {
@@ -447,12 +449,28 @@ export function apply(ctx, config) {
     };
   }, 'feishu-agent: bridge lifecycle');
 
-  // Retry the connection when credentials are written after boot.
+  // Apply credential changes made after boot.
+  //
+  // The long connection authenticates once with the app credentials, so a new
+  // App ID or secret only takes effect after the socket is reopened; other
+  // fields are read live and need nothing here.
   ctx.inject(['settings'], (settingsCtx) => {
     settingsCtx.effect(() => {
       const onUpdate = () => {
-        if (connectedOnce || disposed) return;
-        void start().catch(() => {});
+        if (disposed) return;
+        const appId = credentialResolver(config.connection.appId.get());
+        const appSecret = credentialResolver(config.connection.appSecret.get());
+        const wanted = `${appId}\u0000${appSecret}`;
+        if (!appId || !appSecret) return;
+        if (wanted === liveCredentials && feishu?.status.connected === true) return;
+        log('info', 'feishu-agent: credentials changed; reopening the long connection');
+        void (async () => {
+          await feishu?.dispose();
+          liveCredentials = '';
+          await start().catch((error) => {
+            log('error', `feishu-agent: reconnect failed: ${error?.message ?? error}`);
+          });
+        })();
       };
       return settingsCtx.on('settings/document-updated', onUpdate);
     }, 'feishu-agent: reconnect on settings change');
