@@ -151,6 +151,18 @@ test('the idle sweep releases only conversations past the limit', async () => {
   });
 });
 
+test('listing idle bindings leaves the conversation → session link intact', async () => {
+  await withDirectory(async ({ make }) => {
+    const registry = await make();
+    const now = 10_000_000;
+    registry.set({ key: 'old', sessionId: 's1', lastActiveAt: now - 3 * 60 * 60 * 1000 });
+    const idle = registry.idleBindings(120, now);
+    assert.deepEqual(idle.map((binding) => binding.key), ['old']);
+    // The link survives: this is the record that the next message resumes.
+    assert.equal(registry.get('old').sessionId, 's1');
+  });
+});
+
 test('an idle timeout of zero disables the sweep', async () => {
   await withDirectory(async ({ make }) => {
     const registry = await make();

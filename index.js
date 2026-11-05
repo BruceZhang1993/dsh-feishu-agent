@@ -183,10 +183,14 @@ export function apply(ctx, config) {
     idleTimer = setInterval(() => {
       void (async () => {
         const minutes = config.session.idleTimeoutMin.get();
-        const dropped = registry?.sweep(minutes) ?? [];
-        for (const binding of dropped) {
-          await conversations?.release(binding.key, { dispose: true });
-          debug('feishu-agent: released idle conversation %s', binding.key);
+        // Reclaim the agent but keep the mapping: forgetting it would silently
+        // detach the chat from its session, so the next message would start a
+        // new one and the old session would be orphaned in the UI.
+        const idle = registry?.idleBindings(minutes) ?? [];
+        for (const binding of idle) {
+          if (!conversations?.isLive(binding.key)) continue;
+          await conversations.release(binding.key, { dispose: true, keepBinding: true, quiet: true });
+          debug('feishu-agent: released idle agent for %s (session kept)', binding.key);
         }
       })().catch(() => {});
     }, 60_000);
@@ -456,12 +460,25 @@ export function apply(ctx, config) {
   // fields are read live and need nothing here.
   ctx.inject(['settings'], (settingsCtx) => {
     settingsCtx.effect(() => {
-      const onUpdate = () => {
+      /**
+       * Reopen the connection when the credentials changed.
+       *
+       * The settings event can arrive before this plugin's live config refs
+       * observe the write, so a single attempt can read empty credentials and
+       * give up — which would leave the bridge dead until the next restart.
+       * Retry briefly instead of relying on one event.
+       *
+       * @param {number} [attempt] - retry index.
+       */
+      const onUpdate = (attempt = 0) => {
         if (disposed) return;
         const appId = credentialResolver(config.connection.appId.get());
         const appSecret = credentialResolver(config.connection.appSecret.get());
+        if (!appId || !appSecret) {
+          if (attempt < 6) setTimeout(() => onUpdate(attempt + 1), 500).unref?.();
+          return;
+        }
         const wanted = `${appId}\u0000${appSecret}`;
-        if (!appId || !appSecret) return;
         if (wanted === liveCredentials && feishu?.status.connected === true) return;
         log('info', 'feishu-agent: credentials changed; reopening the long connection');
         void (async () => {
