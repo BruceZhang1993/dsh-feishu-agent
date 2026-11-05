@@ -75,6 +75,79 @@ async function makeHarness({ chatMode = 'topic' } = {}) {
   };
 }
 
+test('a session is attached to the workspace that owns its directory', async () => {
+  const attached = [];
+  const directory = await mkdtemp(join(tmpdir(), 'feishu-agent-attach-'));
+  const registry = new SessionRegistry({ directory });
+  await registry.load();
+  const manager = new ConversationManager({
+    ctx: {
+      get: (name) =>
+        name === 'workspaceRegistry'
+          ? {
+              resolveByPath: async (path) => (path === '/w/demo' ? { attachSession: async (id) => attached.push(id) } : undefined),
+            }
+          : undefined,
+      on: () => () => {},
+      agents: {},
+    },
+    config: {
+      session: routingConfig(),
+      card: routingConfig(),
+      attachments: fakeConfig({ enabled: false, directory: '.inbox', maxBytes: 1024 }),
+    },
+    registry,
+    storeDir: directory,
+    log: () => {},
+    warn: () => {},
+  });
+
+  await manager.attachToWorkspace('session-1', '/w/demo');
+  assert.deepEqual(attached, ['session-1']);
+
+  // A directory no workspace owns is left alone rather than throwing.
+  await manager.attachToWorkspace('session-2', '/w/Other');
+  assert.deepEqual(attached, ['session-1']);
+
+  await registry.flush();
+  await rm(directory, { recursive: true, force: true });
+});
+
+test('stored conversations are attached on startup', async () => {
+  const attached = [];
+  const directory = await mkdtemp(join(tmpdir(), 'feishu-agent-attach-'));
+  const registry = new SessionRegistry({ directory });
+  await registry.load();
+  registry.set({ key: 'p2p:ou_a', sessionId: 'session-a', workspace: '/w/demo', chatId: 'oc_1' });
+  registry.set({ key: 'p2p:ou_b', sessionId: 'session-b', chatId: 'oc_2' });
+
+  const manager = new ConversationManager({
+    ctx: {
+      get: (name) =>
+        name === 'workspaceRegistry'
+          ? { resolveByPath: async () => ({ attachSession: async (id) => attached.push(id) }) }
+          : undefined,
+      on: () => () => {},
+      agents: {},
+    },
+    config: {
+      session: fakeConfig({ ...routingConfig(), workspace: '/w/demo', maxSessions: 20, idleTimeoutMin: 0 }),
+      card: routingConfig(),
+      attachments: fakeConfig({ enabled: false, directory: '.inbox', maxBytes: 1024 }),
+    },
+    registry,
+    storeDir: directory,
+    log: () => {},
+    warn: () => {},
+  });
+
+  await manager.attachStoredSessions();
+  assert.deepEqual(attached.sort(), ['session-a', 'session-b']);
+
+  await registry.flush();
+  await rm(directory, { recursive: true, force: true });
+});
+
 test('a direct message is answered without a topic', async () => {
   const { manager, cleanup } = await makeHarness();
   try {
