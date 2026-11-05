@@ -115,6 +115,9 @@ var EN = {
   busySteer: "Insert into the running turn (steer)",
   busyQueue: "Queue for the next turn",
   busyReject: "Reject and tell the user",
+  agentPromptSection: "Feishu-only prompt",
+  agentPrompt: "Extra instructions",
+  agentPromptHint: "Appended only to Agents this plugin creates, never to other DSH sessions. Edits apply to the next turn. Use it for calling conventions.",
   card: "Card",
   showTools: "Show the tool-call panel",
   showThinking: "Show the thinking panel",
@@ -213,6 +216,9 @@ var ZH = {
   busySteer: "\u63D2\u5165\u5F53\u524D\u4EFB\u52A1\uFF08steer\uFF09",
   busyQueue: "\u6392\u961F\u5230\u4E0B\u4E00\u8F6E",
   busyReject: "\u62D2\u6536\u5E76\u63D0\u793A",
+  agentPromptSection: "\u4EC5\u98DE\u4E66 Agent \u542F\u7528",
+  agentPrompt: "\u9644\u52A0\u63D0\u793A\u8BCD",
+  agentPromptHint: "\u53EA\u6CE8\u5165\u5230\u672C\u63D2\u4EF6\u521B\u5EFA\u7684 Agent\uFF0C\u4E0D\u4F1A\u5F71\u54CD DSH \u5176\u4ED6\u4F1A\u8BDD\uFF1B\u4FEE\u6539\u540E\u4E0B\u4E00\u8F6E\u751F\u6548\u3002\u9002\u5408\u5199\u8C03\u7528\u7EA6\u5B9A\u3002",
   card: "\u5361\u7247",
   showTools: "\u663E\u793A\u5DE5\u5177\u8C03\u7528\u9762\u677F",
   showThinking: "\u663E\u793A\u601D\u8003\u6458\u8981\u9762\u677F",
@@ -551,6 +557,17 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
       style: inputStyle
     })
   );
+  const textAreaField = (path, label, hint, rows = 4) => h(
+    Field,
+    { label, hint },
+    h("textarea", {
+      value: String(current(path, "") ?? ""),
+      disabled,
+      rows,
+      onChange: (event) => edit(path, event.target.value),
+      style: { ...inputStyle, height: "auto", resize: "vertical", fontFamily: "inherit", lineHeight: 1.5 }
+    })
+  );
   const numberField = (path, label, hint) => h(
     Field,
     { label, hint },
@@ -836,6 +853,11 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
         ["queue", "busyQueue"],
         ["reject", "busyReject"]
       ])
+    ),
+    h(
+      Section,
+      { title: t("agentPromptSection") },
+      textAreaField(["session", "prompt"], t("agentPrompt"), t("agentPromptHint"), 5)
     ),
     h(
       Section,

@@ -401,6 +401,7 @@ test('the card convention is registered per agent, never deployment-wide', async
     const sections = [];
     const contexts = [];
     manager.replyConvention = () => '## 飞书卡片回复约定';
+    manager.config.session.prompt = { get: () => '调用工具前先确认参数。' };
     manager.registerContext(
       {
         get: (name) =>
@@ -423,10 +424,16 @@ test('the card convention is registered per agent, never deployment-wide', async
       { text: '' },
     );
 
-    // The convention reaches only this agent's prompt.
-    assert.equal(sections.length, 1);
-    assert.equal(sections[0].name, 'feishu-agent:reply-convention');
-    assert.match(sections[0].text, /飞书卡片回复约定/);
+    // Both sections reach only this agent's prompt.
+    assert.deepEqual(
+      sections.map((entry) => entry.name),
+      ['feishu-agent:deployment-prompt', 'feishu-agent:reply-convention'],
+    );
+    const deployment = sections.find((entry) => entry.name === 'feishu-agent:deployment-prompt');
+    // Live: the provider reads the setting at assembly, so editing it applies
+    // to the next turn without recreating the Agent.
+    assert.equal(deployment.text(), '调用工具前先确认参数。');
+    assert.match(sections.find((entry) => entry.name === 'feishu-agent:reply-convention').text, /飞书卡片回复约定/);
     assert.equal(contexts.length, 1);
   } finally {
     await cleanup();

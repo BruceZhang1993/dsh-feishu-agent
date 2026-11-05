@@ -423,3 +423,32 @@ test('the page renders from a one-shot read when the seat delivers no store', as
   assert.match(html, /appId/);
   assert.match(html, /<select/);
 });
+
+
+test('the Feishu-only prompt has its own section and binds to a text area', async () => {
+  const plugin = await loadClientPlugin();
+  const values = defaultValues();
+  values.session.prompt = '调用工具前先确认参数。';
+  const form = snapshotStore(formSnapshot(values));
+  const catalog = snapshotStore({ status: 'ready', models: null, presets: null, error: null });
+  const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
+  plugin.apply(ctx);
+  const section = registrations.find((entry) => entry.options.name === 'settings.section');
+  const inject = section.options.inject();
+  await inject.loadCatalog();
+
+  const html = renderToStaticMarkup(
+    createElement(section.component, {
+      t: (key) => key,
+      configForm: inject.configForm,
+      catalogStore: inject.catalogStore,
+      peekConfig: inject.peekConfig,
+      peekCatalog: inject.peekCatalog,
+      loadCatalog: inject.loadCatalog,
+      mutate: inject.mutate,
+    }),
+  );
+
+  assert.match(html, /agentPromptSection/);
+  assert.match(html, /<textarea[^>]*>调用工具前先确认参数。/);
+});

@@ -75,6 +75,9 @@ const EN = {
   busySteer: 'Insert into the running turn (steer)',
   busyQueue: 'Queue for the next turn',
   busyReject: 'Reject and tell the user',
+  agentPromptSection: 'Feishu-only prompt',
+  agentPrompt: 'Extra instructions',
+  agentPromptHint: 'Appended only to Agents this plugin creates, never to other DSH sessions. Edits apply to the next turn. Use it for calling conventions.',
   card: 'Card',
   showTools: 'Show the tool-call panel',
   showThinking: 'Show the thinking panel',
@@ -175,6 +178,9 @@ const ZH = {
   busySteer: '插入当前任务（steer）',
   busyQueue: '排队到下一轮',
   busyReject: '拒收并提示',
+  agentPromptSection: '仅飞书 Agent 启用',
+  agentPrompt: '附加提示词',
+  agentPromptHint: '只注入到本插件创建的 Agent，不会影响 DSH 其他会话；修改后下一轮生效。适合写调用约定。',
   card: '卡片',
   showTools: '显示工具调用面板',
   showThinking: '显示思考摘要面板',
@@ -686,6 +692,28 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
     );
 
   /**
+   * Render a multi-line text box bound to one nested field.
+   *
+   * @param {string[]} path - nested path.
+   * @param {string} label - field label.
+   * @param {string} [hint] - help text.
+   * @param {number} [rows] - visible line count.
+   * @returns {object} React element.
+   */
+  const textAreaField = (path, label, hint, rows = 4) =>
+    h(
+      Field,
+      { label, hint },
+      h('textarea', {
+        value: String(current(path, '') ?? ''),
+        disabled,
+        rows,
+        onChange: (event) => edit(path, event.target.value),
+        style: { ...inputStyle, height: 'auto', resize: 'vertical', fontFamily: 'inherit', lineHeight: 1.5 },
+      }),
+    );
+
+  /**
    * Render a numeric input bound to one nested field.
    * @param {string[]} path - nested path.
    * @param {string} label - field label.
@@ -1065,6 +1093,12 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
         ['queue', 'busyQueue'],
         ['reject', 'busyReject'],
       ]),
+    ),
+
+    h(
+      Section,
+      { title: t('agentPromptSection') },
+      textAreaField(['session', 'prompt'], t('agentPrompt'), t('agentPromptHint'), 5),
     ),
 
     h(
