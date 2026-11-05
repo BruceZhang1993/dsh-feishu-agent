@@ -1,0 +1,12 @@
+# dsh-feishu-agent — DSH bundle patch.
+#
+# Inserts the Host half. Every default lives in the plugin's Config schema; the
+# Settings page writes user-visible values straight back into this row's
+# `config` through the ordinary settings path.
+#
+# Required to connect at all: `appId` + `appSecret`. They may also be supplied
+# through the credentials store, which keeps the secret out of this file — set
+# them from Settings → Feishu instead of typing them here.
+- insert:
+    - id: feishu-agent
+      name: dsh-feishu-agent

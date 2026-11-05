@@ -1,0 +1,711 @@
+window.__ModuleLoader__.load({
+  id: "dsh-feishu-agent",
+  factory: (require) => {
+    var module = { exports: {} };
+    var exports = module.exports;
+"use strict";
+var __create = Object.create;
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getProtoOf = Object.getPrototypeOf;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+// client/index.jsx
+var index_exports = {};
+__export(index_exports, {
+  default: () => index_default
+});
+module.exports = __toCommonJS(index_exports);
+var import_react = __toESM(require("react"), 1);
+var h = import_react.default.createElement;
+var ENTRY_ID = "feishu-agent";
+var NS = "settings.feishu-agent";
+var EN = {
+  title: "Feishu agent",
+  description: "Connect Feishu over the long connection. Private chats and group @-mentions start sessions; every request gets a live progress card.",
+  connection: "Connection",
+  appId: "App ID",
+  appIdHint: "From Feishu Open Platform \u2192 Credentials. `env:FEISHU_APP_ID` reads the environment.",
+  appSecret: "App secret",
+  appSecretHint: "Leave blank to keep the stored secret. Set it to replace, or clear it explicitly.",
+  appSecretStored: "A secret is stored.",
+  appSecretClear: "Clear stored secret",
+  domain: "Domain",
+  domainFeishu: "Feishu (China)",
+  domainLark: "Lark (international)",
+  logLevel: "SDK log level",
+  debug: "Log every event",
+  access: "Access",
+  mode: "Who may trigger",
+  modeOpen: "Anyone who can reach the bot",
+  modeAllowlist: "Only the listed users and chats",
+  allowUsers: "Allowed users",
+  allowUsersHint: "One open_id per line (ou_\u2026). `feishu:` prefix is accepted.",
+  allowChats: "Allowed group chats",
+  allowChatsHint: "One chat id per line (oc_\u2026). A listed chat admits every member.",
+  requireMention: "Only react to group @-mentions",
+  session: "New session defaults",
+  workspace: "Workspace",
+  workspaceHint: "Absolute directory. Empty uses the DSH default workspace.",
+  provider: "Model provider",
+  model: "Model",
+  modelHint: "Empty follows the DSH default model.",
+  reasoningEffort: "Thinking effort",
+  reasoningEffortHint: "Empty uses the adapter default. Users can switch per session with /thinking.",
+  agentPreset: "Agent preset",
+  agentPresetHint: "Empty uses the deployment default. A PTC preset exposes run_code sub-calls in the card.",
+  idleTimeoutMin: "Release after (minutes idle)",
+  idleTimeoutHint: "0 keeps conversations until the process exits.",
+  maxSessions: "Maximum live sessions",
+  busyMode: "When a message arrives mid-turn",
+  busySteer: "Insert into the running turn (steer)",
+  busyQueue: "Queue for the next turn",
+  busyReject: "Reject and tell the user",
+  card: "Card",
+  showTools: "Show the tool-call panel",
+  showThinking: "Show the thinking panel",
+  toolsExpanded: "Open the tool panel expanded",
+  thinkingExpanded: "Open the thinking panel expanded",
+  thinkingMaxChars: "Thinking characters kept",
+  toolMaxChars: "Tool detail characters kept",
+  updateIntervalMs: "Minimum update interval (ms)",
+  updateIntervalHint: "Feishu rate-limits card writes; 900 ms is a safe floor.",
+  showFooter: "Show the duration and token footer",
+  runningTemplate: "Header colour while running",
+  successTemplate: "Header colour on success",
+  partialTemplate: "Header colour on a partial result",
+  failedTemplate: "Header colour on failure",
+  stoppedTemplate: "Header colour when stopped",
+  template: "Template",
+  templateHint: "A built-in name (`ticket`, `minimal`) or a JSON file path under the plugin directory.",
+  templateInline: "Inline template JSON",
+  templateInlineHint: "When non-empty this overrides the named template. Sections: ticket, progress, thinking, tools, result, footer.",
+  interaction: "Approvals and questions",
+  forwardApprovals: "Ask for tool approval on a card",
+  forwardQuestions: "Ask questions on a card",
+  answerTimeoutSec: "Wait before failing closed (seconds)",
+  attachments: "Inbound attachments",
+  attachmentsEnabled: "Save inbound images and files into the workspace",
+  attachmentsHint: "Downloading attachments needs the im:resource scope, which requires administrator approval.",
+  attachmentsDirectory: "Inbox directory (workspace-relative)",
+  maxBytes: "Maximum attachment size (bytes)",
+  save: "Save",
+  saving: "Saving\u2026",
+  saved: "Saved",
+  saveFailed: "The Host rejected the change.",
+  readOnly: "This profile stores settings read-only.",
+  loading: "Loading\u2026",
+  unavailable: "This plugin is not active in the current profile.",
+  showAdvanced: "Show advanced",
+  hideAdvanced: "Hide advanced",
+  colorBlue: "Blue",
+  colorGreen: "Green",
+  colorOrange: "Orange",
+  colorRed: "Red",
+  colorGrey: "Grey",
+  colorYellow: "Yellow",
+  colorTurquoise: "Turquoise",
+  colorViolet: "Violet",
+  colorPurple: "Purple",
+  colorIndigo: "Indigo",
+  colorCarmine: "Carmine",
+  colorWathet: "Wathet"
+};
+var ZH = {
+  title: "\u98DE\u4E66 Agent",
+  description: "\u901A\u8FC7\u957F\u8FDE\u63A5\u63A5\u5165\u98DE\u4E66\u3002\u79C1\u804A\u4E0E\u7FA4\u804A @ \u90FD\u4F1A\u5F00\u542F\u4F1A\u8BDD\uFF0C\u6BCF\u6761\u8BF7\u6C42\u5F97\u5230\u4E00\u5F20\u5B9E\u65F6\u66F4\u65B0\u7684\u8FDB\u5EA6\u5361\u7247\u3002",
+  connection: "\u8FDE\u63A5",
+  appId: "App ID",
+  appIdHint: "\u5728\u98DE\u4E66\u5F00\u653E\u5E73\u53F0 \u2192 \u51ED\u8BC1\u4E0E\u57FA\u7840\u4FE1\u606F \u67E5\u770B\u3002\u586B `env:FEISHU_APP_ID` \u8868\u793A\u8BFB\u73AF\u5883\u53D8\u91CF\u3002",
+  appSecret: "App Secret",
+  appSecretHint: "\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5DF2\u4FDD\u5B58\u7684\u5BC6\u94A5\uFF1B\u586B\u5199\u5219\u66FF\u6362\uFF0C\u6E05\u7A7A\u9700\u663E\u5F0F\u64CD\u4F5C\u3002",
+  appSecretStored: "\u5DF2\u4FDD\u5B58\u5BC6\u94A5\u3002",
+  appSecretClear: "\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684\u5BC6\u94A5",
+  domain: "\u57DF\u540D",
+  domainFeishu: "\u98DE\u4E66\uFF08\u4E2D\u56FD\uFF09",
+  domainLark: "Lark\uFF08\u56FD\u9645\uFF09",
+  logLevel: "SDK \u65E5\u5FD7\u7EA7\u522B",
+  debug: "\u8BB0\u5F55\u6BCF\u4E2A\u4E8B\u4EF6",
+  access: "\u8BBF\u95EE\u63A7\u5236",
+  mode: "\u8C01\u53EF\u4EE5\u89E6\u53D1",
+  modeOpen: "\u4EFB\u4F55\u80FD\u7528\u673A\u5668\u4EBA\u7684\u4EBA",
+  modeAllowlist: "\u4EC5\u767D\u540D\u5355\u4E2D\u7684\u7528\u6237\u4E0E\u7FA4",
+  allowUsers: "\u5141\u8BB8\u7684\u7528\u6237",
+  allowUsersHint: "\u6BCF\u884C\u4E00\u4E2A open_id\uFF08ou_\u2026\uFF09\uFF0C\u4E5F\u63A5\u53D7 `feishu:` \u524D\u7F00\u3002",
+  allowChats: "\u5141\u8BB8\u7684\u7FA4",
+  allowChatsHint: "\u6BCF\u884C\u4E00\u4E2A chat_id\uFF08oc_\u2026\uFF09\u3002\u5217\u5165\u7684\u7FA4\u5BF9\u6240\u6709\u6210\u5458\u5F00\u653E\u3002",
+  requireMention: "\u7FA4\u91CC\u53EA\u54CD\u5E94 @ \u673A\u5668\u4EBA",
+  session: "\u65B0\u4F1A\u8BDD\u9ED8\u8BA4\u503C",
+  workspace: "\u5DE5\u4F5C\u533A",
+  workspaceHint: "\u7EDD\u5BF9\u8DEF\u5F84\u3002\u7559\u7A7A\u4F7F\u7528 DSH \u9ED8\u8BA4\u5DE5\u4F5C\u533A\u3002",
+  provider: "\u6A21\u578B Provider",
+  model: "\u6A21\u578B",
+  modelHint: "\u7559\u7A7A\u8DDF\u968F DSH \u9ED8\u8BA4\u6A21\u578B\u3002",
+  reasoningEffort: "\u601D\u8003\u5F3A\u5EA6",
+  reasoningEffortHint: "\u7559\u7A7A\u4F7F\u7528\u9002\u914D\u5668\u9ED8\u8BA4\u3002\u7528\u6237\u53EF\u7528 /thinking \u6309\u4F1A\u8BDD\u5207\u6362\u3002",
+  agentPreset: "Agent Preset",
+  agentPresetHint: "\u7559\u7A7A\u4F7F\u7528\u90E8\u7F72\u9ED8\u8BA4\u3002PTC \u7C7B preset \u4F1A\u5728\u5361\u7247\u91CC\u5C55\u5F00 run_code \u5B50\u8C03\u7528\u3002",
+  idleTimeoutMin: "\u7A7A\u95F2\u91CA\u653E\uFF08\u5206\u949F\uFF09",
+  idleTimeoutHint: "0 \u8868\u793A\u8FDB\u7A0B\u9000\u51FA\u524D\u4E0D\u91CA\u653E\u3002",
+  maxSessions: "\u6700\u5927\u5E76\u53D1\u4F1A\u8BDD\u6570",
+  busyMode: "\u6267\u884C\u4E2D\u53C8\u6536\u5230\u6D88\u606F\u65F6",
+  busySteer: "\u63D2\u5165\u5F53\u524D\u4EFB\u52A1\uFF08steer\uFF09",
+  busyQueue: "\u6392\u961F\u5230\u4E0B\u4E00\u8F6E",
+  busyReject: "\u62D2\u6536\u5E76\u63D0\u793A",
+  card: "\u5361\u7247",
+  showTools: "\u663E\u793A\u5DE5\u5177\u8C03\u7528\u9762\u677F",
+  showThinking: "\u663E\u793A\u601D\u8003\u6458\u8981\u9762\u677F",
+  toolsExpanded: "\u5DE5\u5177\u9762\u677F\u9ED8\u8BA4\u5C55\u5F00",
+  thinkingExpanded: "\u601D\u8003\u9762\u677F\u9ED8\u8BA4\u5C55\u5F00",
+  thinkingMaxChars: "\u4FDD\u7559\u7684\u601D\u8003\u5B57\u7B26\u6570",
+  toolMaxChars: "\u4FDD\u7559\u7684\u5DE5\u5177\u8BE6\u60C5\u5B57\u7B26\u6570",
+  updateIntervalMs: "\u6700\u5C0F\u66F4\u65B0\u95F4\u9694\uFF08\u6BEB\u79D2\uFF09",
+  updateIntervalHint: "\u98DE\u4E66\u5BF9\u5361\u7247\u5199\u5165\u6709\u9650\u6D41\uFF0C900ms \u662F\u5B89\u5168\u4E0B\u9650\u3002",
+  showFooter: "\u663E\u793A\u8017\u65F6\u4E0E token \u9875\u811A",
+  runningTemplate: "\u6267\u884C\u4E2D\u6807\u9898\u989C\u8272",
+  successTemplate: "\u6210\u529F\u6807\u9898\u989C\u8272",
+  partialTemplate: "\u90E8\u5206\u7ED3\u8BBA\u6807\u9898\u989C\u8272",
+  failedTemplate: "\u5931\u8D25\u6807\u9898\u989C\u8272",
+  stoppedTemplate: "\u505C\u6B62\u6807\u9898\u989C\u8272",
+  template: "\u6A21\u677F",
+  templateHint: "\u5185\u7F6E\u540D\uFF08`ticket`\u3001`minimal`\uFF09\u6216\u63D2\u4EF6\u76EE\u5F55\u4E0B\u7684 JSON \u6587\u4EF6\u8DEF\u5F84\u3002",
+  templateInline: "\u5185\u8054\u6A21\u677F JSON",
+  templateInlineHint: "\u975E\u7A7A\u65F6\u8986\u76D6\u4E0A\u9762\u7684\u547D\u540D\u6A21\u677F\u3002\u53EF\u7528\u533A\u5757\uFF1Aticket\u3001progress\u3001thinking\u3001tools\u3001result\u3001footer\u3002",
+  interaction: "\u5BA1\u6279\u4E0E\u63D0\u95EE",
+  forwardApprovals: "\u5DE5\u5177\u5BA1\u6279\u53D1\u5361\u7247\u8BE2\u95EE",
+  forwardQuestions: "\u53CD\u95EE\u53D1\u5361\u7247\u8BE2\u95EE",
+  answerTimeoutSec: "\u8D85\u65F6\u5931\u8D25\u5173\u95ED\uFF08\u79D2\uFF09",
+  attachments: "\u5165\u7AD9\u9644\u4EF6",
+  attachmentsEnabled: "\u628A\u5165\u7AD9\u56FE\u7247\u4E0E\u6587\u4EF6\u4FDD\u5B58\u5230\u5DE5\u4F5C\u533A",
+  attachmentsHint: "\u4E0B\u8F7D\u9644\u4EF6\u9700\u8981 im:resource \u6743\u9650\uFF0C\u5C5E\u4E8E\u9700\u8981\u7BA1\u7406\u5458\u5BA1\u6279\u7684\u6743\u9650\u3002",
+  attachmentsDirectory: "\u6536\u4EF6\u76EE\u5F55\uFF08\u76F8\u5BF9\u5DE5\u4F5C\u533A\uFF09",
+  maxBytes: "\u9644\u4EF6\u5927\u5C0F\u4E0A\u9650\uFF08\u5B57\u8282\uFF09",
+  save: "\u4FDD\u5B58",
+  saving: "\u4FDD\u5B58\u4E2D\u2026",
+  saved: "\u5DF2\u4FDD\u5B58",
+  saveFailed: "Host \u62D2\u7EDD\u4E86\u8FD9\u6B21\u4FEE\u6539\u3002",
+  readOnly: "\u5F53\u524D\u914D\u7F6E\u4E3A\u53EA\u8BFB\u3002",
+  loading: "\u52A0\u8F7D\u4E2D\u2026",
+  unavailable: "\u8BE5\u63D2\u4EF6\u672A\u5728\u5F53\u524D profile \u4E2D\u542F\u7528\u3002",
+  showAdvanced: "\u663E\u793A\u9AD8\u7EA7\u9879",
+  hideAdvanced: "\u6536\u8D77\u9AD8\u7EA7\u9879",
+  colorBlue: "\u84DD\u8272",
+  colorGreen: "\u7EFF\u8272",
+  colorOrange: "\u6A59\u8272",
+  colorRed: "\u7EA2\u8272",
+  colorGrey: "\u7070\u8272",
+  colorYellow: "\u9EC4\u8272",
+  colorTurquoise: "\u9752\u8272",
+  colorViolet: "\u7D2B\u7F57\u5170",
+  colorPurple: "\u7D2B\u8272",
+  colorIndigo: "\u975B\u84DD",
+  colorCarmine: "\u6D0B\u7EA2",
+  colorWathet: "\u6D45\u84DD"
+};
+var TEMPLATE_COLORS = [
+  ["blue", "colorBlue"],
+  ["green", "colorGreen"],
+  ["orange", "colorOrange"],
+  ["red", "colorRed"],
+  ["grey", "colorGrey"],
+  ["yellow", "colorYellow"],
+  ["turquoise", "colorTurquoise"],
+  ["violet", "colorViolet"],
+  ["purple", "colorPurple"],
+  ["indigo", "colorIndigo"],
+  ["carmine", "colorCarmine"],
+  ["wathet", "colorWathet"]
+];
+var inputStyle = {
+  width: "100%",
+  boxSizing: "border-box",
+  height: 32,
+  padding: "0 10px",
+  borderRadius: 8,
+  border: "1px solid var(--dsw-alias-border-l1)",
+  background: "var(--dsw-alias-bg-layer-2)",
+  color: "var(--dsw-alias-label-primary)",
+  font: "inherit",
+  fontSize: 13
+};
+var textareaStyle = { ...inputStyle, height: "auto", minHeight: 64, padding: "8px 10px", resize: "vertical", lineHeight: "20px" };
+function read(section, path, fallback) {
+  let current = section;
+  for (const key of path) {
+    if (current === null || typeof current !== "object") return fallback;
+    current = current[key];
+  }
+  return current === void 0 ? fallback : current;
+}
+function Field({ label, hint, children }) {
+  return h(
+    "div",
+    { style: { display: "flex", flexDirection: "column", gap: 4, marginBottom: 14 } },
+    h("div", { style: { color: "var(--dsw-alias-label-primary)", fontSize: 13, fontWeight: 500 } }, label),
+    children,
+    hint ? h("div", { style: { color: "var(--dsw-alias-label-secondary)", fontSize: 12, lineHeight: "18px" } }, hint) : null
+  );
+}
+function Toggle({ label, checked, onChange, disabled }) {
+  return h(
+    "label",
+    {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+        padding: "8px 0",
+        cursor: disabled ? "not-allowed" : "pointer",
+        fontSize: 13,
+        color: "var(--dsw-alias-label-primary)"
+      }
+    },
+    h("input", {
+      type: "checkbox",
+      checked: checked === true,
+      disabled,
+      onChange: (event) => onChange(event.target.checked),
+      style: { width: 16, height: 16, accentColor: "var(--dsw-alias-brand-primary)" }
+    }),
+    label
+  );
+}
+function Section({ title, children }) {
+  return h(
+    "section",
+    { style: { marginBottom: 28 } },
+    h(
+      "h3",
+      {
+        style: {
+          margin: "0 0 12px",
+          fontSize: 14,
+          fontWeight: 600,
+          color: "var(--dsw-alias-label-primary)",
+          paddingBottom: 8,
+          borderBottom: "0.5px solid var(--dsw-alias-border-l2)"
+        }
+      },
+      title
+    ),
+    children
+  );
+}
+var PageBoundary = class extends import_react.default.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+  render() {
+    if (this.state.error !== null) {
+      const message = this.state.error instanceof Error ? this.state.error.message : String(this.state.error);
+      return h(
+        "div",
+        { role: "alert", style: { padding: 16, color: "var(--dsw-alias-state-error-primary)", fontSize: 12 } },
+        `Feishu agent settings failed to render: ${message}`
+      );
+    }
+    return this.props.children;
+  }
+};
+function FeishuAgentPage(props) {
+  const t = typeof props.t === "function" ? props.t : (key) => key;
+  const form = props.form;
+  const [advanced, setAdvanced] = import_react.default.useState(false);
+  const [draft, setDraft] = import_react.default.useState({});
+  const [busy, setBusy] = import_react.default.useState(false);
+  const [failed, setFailed] = import_react.default.useState(false);
+  const [savedAt, setSavedAt] = import_react.default.useState(0);
+  if (props.view === "summary") {
+    return h("div", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("description"));
+  }
+  if (!form) return null;
+  const state = form.state;
+  if (state.status === "unavailable") {
+    return h("div", { style: { padding: 16, fontSize: 13, color: "var(--dsw-alias-label-secondary)" } }, t("unavailable"));
+  }
+  if (state.status === "loading" || state.value === void 0) {
+    return h("div", { style: { padding: 16, fontSize: 13, color: "var(--dsw-alias-label-secondary)" } }, t("loading"));
+  }
+  const value = state.value ?? {};
+  const writable = state.writable !== false;
+  const secretStored = read(value, ["connection", "appSecret"], "") !== "";
+  const secretInput = draft.secret ?? "";
+  const edit = (path, next) => {
+    setDraft((current2) => ({ ...current2, [path.join(".")]: next }));
+    setFailed(false);
+  };
+  const current = (path, fallback) => {
+    const key = path.join(".");
+    return key in draft ? draft[key] : read(value, path, fallback);
+  };
+  const onSave = async () => {
+    setBusy(true);
+    setFailed(false);
+    try {
+      const ops = [];
+      for (const [key, next] of Object.entries(draft)) {
+        ops.push({ op: "set", path: key.split("."), value: next });
+      }
+      if (secretInput.length > 0) ops.push({ op: "set", path: ["connection", "appSecret"], value: secretInput });
+      if (draft.clearSecret === true) ops.push({ op: "set", path: ["connection", "appSecret"], value: "" });
+      if (ops.length === 0) {
+        setSavedAt(Date.now());
+        return;
+      }
+      const accepted = await form.mutate(ops);
+      if (accepted) {
+        setDraft({});
+        setSavedAt(Date.now());
+      } else {
+        setFailed(true);
+      }
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const disabled = busy || !writable;
+  const textField = (path, label, hint, extra = {}) => h(
+    Field,
+    { label, hint },
+    h("input", {
+      type: "text",
+      value: String(current(path, "") ?? ""),
+      disabled,
+      placeholder: extra.placeholder,
+      onChange: (event) => edit(path, event.target.value),
+      style: inputStyle
+    })
+  );
+  const numberField = (path, label, hint) => h(
+    Field,
+    { label, hint },
+    h("input", {
+      type: "number",
+      value: Number(current(path, 0) ?? 0),
+      disabled,
+      min: 0,
+      onChange: (event) => edit(path, Number(event.target.value)),
+      style: inputStyle
+    })
+  );
+  const listField = (path, label, hint) => h(
+    Field,
+    { label, hint },
+    h("textarea", {
+      value: (Array.isArray(current(path, [])) ? current(path, []) : []).join("\n"),
+      disabled,
+      placeholder: "ou_xxxxxxxx",
+      onChange: (event) => edit(
+        path,
+        event.target.value.split("\n").map((line) => line.trim()).filter((line) => line.length > 0)
+      ),
+      style: textareaStyle
+    })
+  );
+  const selectField = (path, label, options, hint) => h(
+    Field,
+    { label, hint },
+    h(
+      "select",
+      {
+        value: String(current(path, options[0][0]) ?? options[0][0]),
+        disabled,
+        onChange: (event) => edit(path, event.target.value),
+        style: inputStyle
+      },
+      ...options.map(([optionValue, optionLabel]) => h("option", { key: optionValue, value: optionValue }, t(optionLabel)))
+    )
+  );
+  const colorOptions = TEMPLATE_COLORS.map(([color, key]) => [color, key]);
+  return h(
+    "div",
+    { "data-feishu-agent-page": "1", style: { padding: "4px 0 24px" } },
+    h(
+      "div",
+      { style: { marginBottom: 20 } },
+      h("h2", { style: { margin: "0 0 6px", fontSize: 16, fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t("title")),
+      h("p", { style: { margin: 0, fontSize: 13, lineHeight: "20px", color: "var(--dsw-alias-label-secondary)" } }, t("description"))
+    ),
+    h(
+      Section,
+      { title: t("connection") },
+      textField(["connection", "appId"], t("appId"), t("appIdHint")),
+      h(
+        Field,
+        { label: t("appSecret"), hint: t("appSecretHint") },
+        h("input", {
+          type: "password",
+          value: secretInput,
+          disabled,
+          placeholder: secretStored ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\uFF08" + t("appSecretStored") + "\uFF09" : "",
+          autoComplete: "new-password",
+          onChange: (event) => {
+            setDraft((currentDraft) => ({ ...currentDraft, secret: event.target.value, clearSecret: false }));
+            setFailed(false);
+          },
+          style: inputStyle
+        }),
+        secretStored ? h(
+          "label",
+          { style: { display: "flex", gap: 6, alignItems: "center", fontSize: 12, color: "var(--dsw-alias-label-secondary)" } },
+          h("input", {
+            type: "checkbox",
+            checked: draft.clearSecret === true,
+            disabled,
+            onChange: (event) => {
+              setDraft((currentDraft) => ({ ...currentDraft, clearSecret: event.target.checked, secret: "" }));
+              setFailed(false);
+            }
+          }),
+          t("appSecretClear")
+        ) : null
+      ),
+      selectField(["connection", "domain"], t("domain"), [
+        ["feishu", "domainFeishu"],
+        ["lark", "domainLark"]
+      ]),
+      h(
+        "div",
+        { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
+        selectField(["connection", "logLevel"], t("logLevel"), [
+          ["error", "error"],
+          ["warn", "warn"],
+          ["info", "info"],
+          ["debug", "debug"]
+        ]),
+        h(Toggle, {
+          label: t("debug"),
+          checked: current(["connection", "debug"], false) === true,
+          disabled,
+          onChange: (next) => edit(["connection", "debug"], next)
+        })
+      )
+    ),
+    h(
+      Section,
+      { title: t("access") },
+      selectField(["access", "mode"], t("mode"), [
+        ["open", "modeOpen"],
+        ["allowlist", "modeAllowlist"]
+      ]),
+      String(current(["access", "mode"], "open")) === "allowlist" ? h(
+        "div",
+        null,
+        listField(["access", "allowUsers"], t("allowUsers"), t("allowUsersHint")),
+        listField(["access", "allowChats"], t("allowChats"), t("allowChatsHint"))
+      ) : null,
+      h(Toggle, {
+        label: t("requireMention"),
+        checked: current(["access", "requireMentionInGroup"], true) === true,
+        disabled,
+        onChange: (next) => edit(["access", "requireMentionInGroup"], next)
+      })
+    ),
+    h(
+      Section,
+      { title: t("session") },
+      textField(["session", "workspace"], t("workspace"), t("workspaceHint"), { placeholder: "/home/me/Projects/foo" }),
+      textField(["session", "provider"], t("provider"), ""),
+      textField(["session", "model"], t("model"), t("modelHint")),
+      selectField(["session", "reasoningEffort"], t("reasoningEffort"), [
+        ["", "default"],
+        ["low", "low"],
+        ["medium", "medium"],
+        ["high", "high"],
+        ["max", "max"]
+      ], t("reasoningEffortHint")),
+      textField(["session", "agentPreset"], t("agentPreset"), t("agentPresetHint")),
+      h(
+        "div",
+        { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
+        numberField(["session", "idleTimeoutMin"], t("idleTimeoutMin"), t("idleTimeoutHint")),
+        numberField(["session", "maxSessions"], t("maxSessions"))
+      ),
+      selectField(["session", "busyMode"], t("busyMode"), [
+        ["steer", "busySteer"],
+        ["queue", "busyQueue"],
+        ["reject", "busyReject"]
+      ])
+    ),
+    h(
+      Section,
+      { title: t("card") },
+      h(Toggle, {
+        label: t("showTools"),
+        checked: current(["card", "showTools"], true) === true,
+        disabled,
+        onChange: (next) => edit(["card", "showTools"], next)
+      }),
+      h(Toggle, {
+        label: t("showThinking"),
+        checked: current(["card", "showThinking"], true) === true,
+        disabled,
+        onChange: (next) => edit(["card", "showThinking"], next)
+      }),
+      h(Toggle, {
+        label: t("showFooter"),
+        checked: current(["card", "showFooter"], true) === true,
+        disabled,
+        onChange: (next) => edit(["card", "showFooter"], next)
+      }),
+      h(Toggle, {
+        label: t("showAdvanced"),
+        checked: advanced,
+        onChange: setAdvanced
+      }),
+      advanced ? h(
+        "div",
+        { style: { marginTop: 8 } },
+        textField(["card", "template"], t("template"), t("templateHint"), { placeholder: "ticket" }),
+        h(
+          Field,
+          { label: t("templateInline"), hint: t("templateInlineHint") },
+          h("textarea", {
+            value: String(current(["card", "templateInline"], "") ?? ""),
+            disabled,
+            onChange: (event) => edit(["card", "templateInline"], event.target.value),
+            style: { ...textareaStyle, minHeight: 120, fontFamily: "ui-monospace, monospace", fontSize: 12 }
+          })
+        ),
+        h(
+          "div",
+          { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 } },
+          selectField(["card", "runningTemplate"], t("runningTemplate"), colorOptions),
+          selectField(["card", "successTemplate"], t("successTemplate"), colorOptions),
+          selectField(["card", "partialTemplate"], t("partialTemplate"), colorOptions),
+          selectField(["card", "failedTemplate"], t("failedTemplate"), colorOptions),
+          selectField(["card", "stoppedTemplate"], t("stoppedTemplate"), colorOptions)
+        ),
+        h(Toggle, {
+          label: t("toolsExpanded"),
+          checked: current(["card", "toolsExpanded"], false) === true,
+          disabled,
+          onChange: (next) => edit(["card", "toolsExpanded"], next)
+        }),
+        h(Toggle, {
+          label: t("thinkingExpanded"),
+          checked: current(["card", "thinkingExpanded"], false) === true,
+          disabled,
+          onChange: (next) => edit(["card", "thinkingExpanded"], next)
+        }),
+        h(
+          "div",
+          { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
+          numberField(["card", "thinkingMaxChars"], t("thinkingMaxChars")),
+          numberField(["card", "toolMaxChars"], t("toolMaxChars")),
+          numberField(["card", "updateIntervalMs"], t("updateIntervalMs"), t("updateIntervalHint"))
+        )
+      ) : null
+    ),
+    h(
+      Section,
+      { title: t("interaction") },
+      h(Toggle, {
+        label: t("forwardApprovals"),
+        checked: current(["interaction", "forwardApprovals"], true) === true,
+        disabled,
+        onChange: (next) => edit(["interaction", "forwardApprovals"], next)
+      }),
+      h(Toggle, {
+        label: t("forwardQuestions"),
+        checked: current(["interaction", "forwardQuestions"], true) === true,
+        disabled,
+        onChange: (next) => edit(["interaction", "forwardQuestions"], next)
+      }),
+      numberField(["interaction", "answerTimeoutSec"], t("answerTimeoutSec"))
+    ),
+    h(
+      Section,
+      { title: t("attachments") },
+      h(Toggle, {
+        label: t("attachmentsEnabled"),
+        checked: current(["attachments", "enabled"], true) === true,
+        disabled,
+        onChange: (next) => edit(["attachments", "enabled"], next)
+      }),
+      h("p", { style: { margin: "0 0 12px", fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" } }, t("attachmentsHint")),
+      textField(["attachments", "directory"], t("attachmentsDirectory")),
+      numberField(["attachments", "maxBytes"], t("maxBytes"))
+    ),
+    h(
+      "div",
+      { style: { display: "flex", alignItems: "center", gap: 12, marginTop: 8 } },
+      h(
+        "button",
+        {
+          type: "button",
+          disabled: disabled || Object.keys(draft).length === 0,
+          onClick: onSave,
+          style: {
+            height: 32,
+            padding: "0 16px",
+            borderRadius: 8,
+            border: "none",
+            background: "var(--dsw-alias-brand-primary)",
+            color: "#fff",
+            fontSize: 13,
+            cursor: disabled ? "not-allowed" : "pointer",
+            opacity: disabled ? 0.6 : 1
+          }
+        },
+        busy ? t("saving") : t("save")
+      ),
+      failed ? h("span", { role: "alert", style: { fontSize: 12, color: "var(--dsw-alias-state-error-primary)" } }, t("saveFailed")) : !writable ? h("span", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("readOnly")) : savedAt > 0 ? h("span", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("saved")) : null
+    )
+  );
+}
+var index_default = {
+  inject: ["slots", "configForms", "locale"],
+  apply(ctx) {
+    ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), "feishu-agent: settings dictionaries");
+    ctx.effect(
+      () => ctx.configForms.whileServed(
+        [ENTRY_ID],
+        () => ctx.slots.inject(
+          "plugins.row.config",
+          () => ctx.slots.register(
+            {
+              name: "plugins.row.config",
+              key: `dsh-feishu-agent#${ENTRY_ID}`,
+              locale: NS
+            },
+            (props) => h(PageBoundary, null, h(FeishuAgentPage, props))
+          )
+        )
+      ),
+      "feishu-agent: settings page"
+    );
+  }
+};
+
+    return module.exports;
+  }
+});
