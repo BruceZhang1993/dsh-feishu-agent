@@ -16,6 +16,8 @@
 
 import React from 'react';
 
+import { buildSaveOps } from './save-ops.js';
+
 const h = React.createElement;
 
 /** Host patch entry id owned by this bundle (also the settings namespace). */
@@ -104,6 +106,7 @@ const EN = {
   saving: 'Saving…',
   saved: 'Saved',
   saveFailed: 'The Host rejected the change.',
+  saveRejected: 'The Host rejected the change (no reason was reported).',
   readOnly: 'This profile stores settings read-only.',
   loading: 'Loading…',
   unavailable: 'This plugin is not active in the current profile.',
@@ -203,6 +206,7 @@ const ZH = {
   saving: '保存中…',
   saved: '已保存',
   saveFailed: 'Host 拒绝了这次修改。',
+  saveRejected: 'Host 拒绝了这次修改（未给出原因）。',
   readOnly: '当前配置为只读。',
   loading: '加载中…',
   unavailable: '该插件未在当前 profile 中启用。',
@@ -350,9 +354,9 @@ function Section({ title, children }) {
  * module scope and the component falls back to them. Props still win when they
  * arrive, so an injected store stays authoritative where the seat supports it.
  *
- * @type {{ form: object|null, catalog: { store: object, load: () => Promise<void> }|null }}
+ * @type {{ form: object|null, catalog: { store: object, load: () => Promise<void> }|null, settings: object|null }}
  */
-const pluginSources = { form: null, catalog: null };
+const pluginSources = { form: null, catalog: null, settings: null };
 
 /** Stable no-op store, so the snapshot hook is always called unconditionally. */
 const EMPTY_STORE = { getSnapshot: () => null, subscribe: () => () => {} };
@@ -568,13 +572,14 @@ class PageBoundary extends React.Component {
  * @param {(key: string) => string} props.t - locale lookup.
  * @returns {object|null} React element.
  */
-function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
+function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, settings }) {
   // `state`/`catalog` are resolved by the caller from plain store props.
   const [advanced, setAdvanced] = React.useState(false);
   const [draft, setDraft] = React.useState({});
   const [busy, setBusy] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
   const [savedAt, setSavedAt] = React.useState(0);
+  const [saveError, setSaveError] = React.useState('');
 
   React.useEffect(() => {
     if (typeof loadCatalog === 'function') loadCatalog();
@@ -619,27 +624,36 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
   const onSave = async () => {
     setBusy(true);
     setFailed(false);
+    setSaveError('');
     try {
-      /** @type {Array<{op: string, path: string[], value?: unknown}>} */
-      const ops = [];
-      for (const [key, next] of Object.entries(draft)) {
-        ops.push({ op: 'set', path: key.split('.'), value: next });
-      }
-      if (secretInput.length > 0) ops.push({ op: 'set', path: ['connection', 'appSecret'], value: secretInput });
-      if (draft.clearSecret === true) ops.push({ op: 'set', path: ['connection', 'appSecret'], value: '' });
+      const ops = buildSaveOps(draft, secretInput);
       if (ops.length === 0) {
         setSavedAt(Date.now());
         return;
       }
-      const accepted = await mutate(ops);
-      if (accepted) {
-        setDraft({});
-        setSavedAt(Date.now());
-        if (typeof onSaved === 'function') onSaved();
+
+      // Prefer the settings Remote directly: it answers with the Host's own
+      // refusal reason, which the form's boolean write result discards.
+      if (settings && typeof settings.mutate === 'function') {
+        const result = await settings.mutate(ENTRY_ID, ops, state.revision);
+        if (result && result.ok === false) {
+          setSaveError(`${result.error?.code ?? 'error'}：${result.error?.message ?? ''}`);
+          setFailed(true);
+          return;
+        }
       } else {
-        setFailed(true);
+        const accepted = await mutate(ops);
+        if (!accepted) {
+          setSaveError(t('saveRejected'));
+          setFailed(true);
+          return;
+        }
       }
-    } catch {
+      setDraft({});
+      setSavedAt(Date.now());
+      if (typeof onSaved === 'function') onSaved();
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : String(error));
       setFailed(true);
     } finally {
       setBusy(false);
@@ -1181,7 +1195,11 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
         busy ? t('saving') : t('save'),
       ),
       failed
-        ? h('span', { role: 'alert', style: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' } }, t('saveFailed'))
+        ? h(
+            'span',
+            { role: 'alert', style: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' } },
+            saveError || t('saveFailed'),
+          )
         : !writable
           ? h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, t('readOnly'))
           : savedAt > 0
@@ -1216,6 +1234,7 @@ function PluginRowConfigPage(props) {
     catalog,
     loadCatalog: props.loadCatalog,
     onSaved: refresh,
+    settings: pluginSources.settings,
   }));
 }
 
@@ -1243,6 +1262,7 @@ function SettingsSectionPage(props) {
     catalog,
     loadCatalog: props.loadCatalog,
     onSaved: refresh,
+    settings: pluginSources.settings,
   }));
 }
 
@@ -1250,7 +1270,7 @@ export default {
   // `remote` and its two namespaces are separate Cordis services: the container
   // alone cannot read a namespace, and a runtime ctx.inject never resolves one.
   // Both namespaces ship with the web-app bundle, so they are static deps here.
-  inject: ['slots', 'configForms', 'locale', 'remote', 'remote.session', 'remote.agentPresets'],
+  inject: ['slots', 'configForms', 'locale', 'remote', 'remote.session', 'remote.agentPresets', 'remote.settings'],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'feishu-agent: settings dictionaries');
 
@@ -1264,6 +1284,9 @@ export default {
     });
     pluginSources.form = form;
     pluginSources.catalog = catalog;
+    // Writing through the settings Remote answers with the Host's refusal
+    // reason; the shared form's write path only reports a boolean.
+    pluginSources.settings = ctx.remote.settings;
     // The row's own configuration page in Plugins, for anyone already there.
     ctx.effect(
       () =>

@@ -39,6 +39,29 @@ __export(index_exports, {
 });
 module.exports = __toCommonJS(index_exports);
 var import_react = __toESM(require("react"), 1);
+
+// client/save-ops.js
+var UI_ONLY_KEYS = /* @__PURE__ */ new Set(["secret", "clearSecret"]);
+var SECRET_PATH = ["connection", "appSecret"];
+function buildSaveOps(draft, secretInput = "") {
+  const ops = [];
+  for (const [key, value] of Object.entries(draft ?? {})) {
+    if (UI_ONLY_KEYS.has(key)) continue;
+    const path = String(key).split(".").filter((part) => part.length > 0);
+    if (path.length === 0) continue;
+    if (value === void 0) continue;
+    ops.push({ op: "set", path, value });
+  }
+  if (typeof secretInput === "string" && secretInput.length > 0) {
+    ops.push({ op: "set", path: [...SECRET_PATH], value: secretInput });
+  }
+  if (draft?.clearSecret === true) {
+    ops.push({ op: "set", path: [...SECRET_PATH], value: "" });
+  }
+  return ops;
+}
+
+// client/index.jsx
 var h = import_react.default.createElement;
 var ENTRY_ID = "feishu-agent";
 var NS = "settings.feishu-agent";
@@ -121,6 +144,7 @@ var EN = {
   saving: "Saving\u2026",
   saved: "Saved",
   saveFailed: "The Host rejected the change.",
+  saveRejected: "The Host rejected the change (no reason was reported).",
   readOnly: "This profile stores settings read-only.",
   loading: "Loading\u2026",
   unavailable: "This plugin is not active in the current profile.",
@@ -218,6 +242,7 @@ var ZH = {
   saving: "\u4FDD\u5B58\u4E2D\u2026",
   saved: "\u5DF2\u4FDD\u5B58",
   saveFailed: "Host \u62D2\u7EDD\u4E86\u8FD9\u6B21\u4FEE\u6539\u3002",
+  saveRejected: "Host \u62D2\u7EDD\u4E86\u8FD9\u6B21\u4FEE\u6539\uFF08\u672A\u7ED9\u51FA\u539F\u56E0\uFF09\u3002",
   readOnly: "\u5F53\u524D\u914D\u7F6E\u4E3A\u53EA\u8BFB\u3002",
   loading: "\u52A0\u8F7D\u4E2D\u2026",
   unavailable: "\u8BE5\u63D2\u4EF6\u672A\u5728\u5F53\u524D profile \u4E2D\u542F\u7528\u3002",
@@ -325,7 +350,7 @@ function Section({ title, children }) {
     children
   );
 }
-var pluginSources = { form: null, catalog: null };
+var pluginSources = { form: null, catalog: null, settings: null };
 var EMPTY_STORE = { getSnapshot: () => null, subscribe: () => () => {
 } };
 function useStoreSnapshot(store) {
@@ -446,12 +471,13 @@ var PageBoundary = class extends import_react.default.Component {
     return this.props.children;
   }
 };
-function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
+function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, settings }) {
   const [advanced, setAdvanced] = import_react.default.useState(false);
   const [draft, setDraft] = import_react.default.useState({});
   const [busy, setBusy] = import_react.default.useState(false);
   const [failed, setFailed] = import_react.default.useState(false);
   const [savedAt, setSavedAt] = import_react.default.useState(0);
+  const [saveError, setSaveError] = import_react.default.useState("");
   import_react.default.useEffect(() => {
     if (typeof loadCatalog === "function") loadCatalog();
   }, []);
@@ -477,26 +503,33 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
   const onSave = async () => {
     setBusy(true);
     setFailed(false);
+    setSaveError("");
     try {
-      const ops = [];
-      for (const [key, next] of Object.entries(draft)) {
-        ops.push({ op: "set", path: key.split("."), value: next });
-      }
-      if (secretInput.length > 0) ops.push({ op: "set", path: ["connection", "appSecret"], value: secretInput });
-      if (draft.clearSecret === true) ops.push({ op: "set", path: ["connection", "appSecret"], value: "" });
+      const ops = buildSaveOps(draft, secretInput);
       if (ops.length === 0) {
         setSavedAt(Date.now());
         return;
       }
-      const accepted = await mutate(ops);
-      if (accepted) {
-        setDraft({});
-        setSavedAt(Date.now());
-        if (typeof onSaved === "function") onSaved();
+      if (settings && typeof settings.mutate === "function") {
+        const result = await settings.mutate(ENTRY_ID, ops, state.revision);
+        if (result && result.ok === false) {
+          setSaveError(`${result.error?.code ?? "error"}\uFF1A${result.error?.message ?? ""}`);
+          setFailed(true);
+          return;
+        }
       } else {
-        setFailed(true);
+        const accepted = await mutate(ops);
+        if (!accepted) {
+          setSaveError(t("saveRejected"));
+          setFailed(true);
+          return;
+        }
       }
-    } catch {
+      setDraft({});
+      setSavedAt(Date.now());
+      if (typeof onSaved === "function") onSaved();
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : String(error));
       setFailed(true);
     } finally {
       setBusy(false);
@@ -924,7 +957,11 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
         },
         busy ? t("saving") : t("save")
       ),
-      failed ? h("span", { role: "alert", style: { fontSize: 12, color: "var(--dsw-alias-state-error-primary)" } }, t("saveFailed")) : !writable ? h("span", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("readOnly")) : savedAt > 0 ? h("span", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("saved")) : null
+      failed ? h(
+        "span",
+        { role: "alert", style: { fontSize: 12, color: "var(--dsw-alias-state-error-primary)" } },
+        saveError || t("saveFailed")
+      ) : !writable ? h("span", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("readOnly")) : savedAt > 0 ? h("span", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("saved")) : null
     )
   );
 }
@@ -946,7 +983,8 @@ function PluginRowConfigPage(props) {
     t,
     catalog,
     loadCatalog: props.loadCatalog,
-    onSaved: refresh
+    onSaved: refresh,
+    settings: pluginSources.settings
   }));
 }
 function SettingsSectionPage(props) {
@@ -962,14 +1000,15 @@ function SettingsSectionPage(props) {
     t,
     catalog,
     loadCatalog: props.loadCatalog,
-    onSaved: refresh
+    onSaved: refresh,
+    settings: pluginSources.settings
   }));
 }
 var index_default = {
   // `remote` and its two namespaces are separate Cordis services: the container
   // alone cannot read a namespace, and a runtime ctx.inject never resolves one.
   // Both namespaces ship with the web-app bundle, so they are static deps here.
-  inject: ["slots", "configForms", "locale", "remote", "remote.session", "remote.agentPresets"],
+  inject: ["slots", "configForms", "locale", "remote", "remote.session", "remote.agentPresets", "remote.settings"],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), "feishu-agent: settings dictionaries");
     const form = ctx.configForms.get(ENTRY_ID);
@@ -979,6 +1018,7 @@ var index_default = {
     });
     pluginSources.form = form;
     pluginSources.catalog = catalog;
+    pluginSources.settings = ctx.remote.settings;
     ctx.effect(
       () => ctx.configForms.whileServed(
         [ENTRY_ID],
