@@ -298,3 +298,16 @@ test('a direct message omits the group-visibility warning and unknown fields', (
   assert.doesNotMatch(text, /会话名称：/);
   assert.doesNotMatch(text, /话题 ID：/);
 });
+
+
+test('disposing the bridge stops agents but keeps every conversation mapping', async () => {
+  const { manager, registry, cleanup } = await makeHarness();
+  try {
+    registry.set({ key: 'p2p:ou_a', sessionId: 'session-a', chatId: 'oc_1' });
+    // No live entry: disposal must not delete the binding on that basis either.
+    await manager.disposeAll();
+    assert.equal(registry.get('p2p:ou_a').sessionId, 'session-a');
+  } finally {
+    await cleanup();
+  }
+});
