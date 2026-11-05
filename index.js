@@ -521,7 +521,7 @@ function replyConvention() {
     '在回复的最后，用一个 ```result 代码块给出结构化结论（这是卡片上色与摘要的唯一来源）：',
     '',
     '```result',
-    '{"status":"success","summary":"一句话结论","advice":"可选的处理建议","evidence":["可选的关键证据"]}',
+    '{"status":"success","summary":"一句话结论","advice":"可选的处理建议"}',
     '```',
     '',
     '- `status` 取 `success`（已定位并给出结论）、`partial`（有线索但未闭环）、`failed`（排查失败或无法处理）之一。',

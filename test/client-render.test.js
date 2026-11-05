@@ -199,7 +199,7 @@ test('the settings section renders real selectors for model, effort and preset',
   const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
 
   plugin.apply(ctx);
-  assert.equal(registrations.length, 2, 'both seats register');
+  assert.equal(registrations.length, 4, 'two config seats plus two row decorations');
 
   const section = registrations.find((entry) => entry.options.name === 'settings.section');
   assert.ok(section, 'settings.section is registered');
@@ -338,6 +338,32 @@ test('a store whose subscribe is a prototype method using this still works', asy
   );
   assert.match(html, /appId/);
   assert.match(html, /Model pool/);
+});
+
+test('a Session row is decorated only when its title carries the Feishu marker', async () => {
+  const plugin = await loadClientPlugin();
+  const form = snapshotStore(formSnapshot(defaultValues()));
+  const catalog = snapshotStore({ status: 'ready', models: null, presets: null, error: null });
+  const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
+  plugin.apply(ctx);
+  const leading = registrations.find((entry) => entry.options.name === 'sidebar.session.row.leading');
+  const trailing = registrations.find((entry) => entry.options.name === 'sidebar.session.row.trailing');
+  assert.ok(leading, 'the leading seat is registered');
+  assert.ok(trailing, 'the trailing seat is registered');
+
+  const rows = {
+    'session-feishu': { title: '飞书 · 工单排查' },
+    'session-local': { title: '本地会话' },
+    'session-untitled': {},
+  };
+  const useSessions = (selector) => selector({ byId: rows });
+
+  const feishuRow = renderToStaticMarkup(createElement(leading.component, { sessionId: 'session-feishu', useSessions }));
+  assert.match(feishuRow, /<svg/);
+  const localRow = renderToStaticMarkup(createElement(leading.component, { sessionId: 'session-local', useSessions }));
+  assert.equal(localRow, '');
+  const untitledRow = renderToStaticMarkup(createElement(leading.component, { sessionId: 'session-untitled', useSessions }));
+  assert.equal(untitledRow, '');
 });
 
 test('the plugin declares the Remote namespaces it reads', async () => {

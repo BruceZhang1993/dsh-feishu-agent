@@ -21,7 +21,8 @@ test('default template is card JSON 2.0 and carries every section', () => {
   assert.equal(template.schema, '2.0');
   assert.equal(template.config.update_multi, true);
   const ids = template.body.elements.map((element) => element.id).filter(Boolean);
-  assert.deepEqual(ids, ['ticket', 'progress', 'thinking', 'tools', 'result', 'footer']);
+  // No `progress` row: the card shows the conclusion, not a step log.
+  assert.deepEqual(ids, ['ticket', 'thinking', 'tools', 'result', 'footer']);
 });
 
 test('renderTemplate turns the section markers into element_id and drops empty sections', () => {
@@ -46,15 +47,10 @@ test('renderTemplate turns the section markers into element_id and drops empty s
   assert.equal(card.schema, '2.0');
   assert.equal(card.header.template, 'blue');
   assert.equal(card.header.title.content, '⏳ 处理中');
-  // Every empty section dropped, leaving the progress element and the template's
-  // own unconditional separator.
-  assert.deepEqual(
-    card.body.elements.map((element) => element.element_id ?? element.tag),
-    ['progress', 'hr'],
-  );
+  // Every empty section dropped, leaving only the template's own separator.
+  assert.deepEqual(card.body.elements.map((element) => element.element_id ?? element.tag), ['hr']);
   // The marker `id` must never reach Feishu: 2.0 rejects unknown properties.
-  assert.equal(card.body.elements[0].id, undefined);
-  assert.equal(card.body.elements[0].element_id, 'progress');
+  for (const element of card.body.elements) assert.equal(element.id, undefined);
 });
 
 test('unknown placeholders render empty rather than leaking template syntax', () => {
@@ -208,5 +204,6 @@ test('resolveTemplate falls back to the default on a broken override', () => {
 
 test('resolveTemplate reads a named built-in', () => {
   const resolved = resolveTemplate({ templateInline: { get: () => '' }, template: { get: () => 'minimal' } });
-  assert.equal(resolved.body.elements.length, 4);
+  // hr + result + footer, with no progress row.
+  assert.equal(resolved.body.elements.length, 3);
 });

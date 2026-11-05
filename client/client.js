@@ -1004,6 +1004,44 @@ function SettingsSectionPage(props) {
     settings: pluginSources.settings
   }));
 }
+var TITLE_MARKER = "\u98DE\u4E66";
+function FeishuGlyph() {
+  return h(
+    "svg",
+    {
+      width: 14,
+      height: 14,
+      viewBox: "0 0 24 24",
+      "aria-hidden": "true",
+      focusable: "false",
+      style: { display: "block" }
+    },
+    h("rect", { x: 1, y: 1, width: 22, height: 22, rx: 6, fill: "#3370ff" }),
+    h("path", {
+      d: "M7 9.2h10a1.6 1.6 0 0 1 1.6 1.6v3.4a1.6 1.6 0 0 1-1.6 1.6h-5.2l-3.1 2.5v-2.5H7a1.6 1.6 0 0 1-1.6-1.6v-3.4A1.6 1.6 0 0 1 7 9.2Z",
+      fill: "none",
+      stroke: "#fff",
+      strokeWidth: 1.6,
+      strokeLinejoin: "round"
+    })
+  );
+}
+function SessionRowLeading(props) {
+  const sessionId = props.sessionId;
+  const title = props.useSessions(
+    (list) => list?.byId?.[sessionId]?.title ?? list?.byId?.[sessionId]?.displayTitle ?? null
+  );
+  if (typeof title !== "string" || !title.startsWith(TITLE_MARKER)) return null;
+  return h(FeishuGlyph);
+}
+function SessionRowTrailing(props) {
+  const sessionId = props.sessionId;
+  const title = props.useSessions(
+    (list) => list?.byId?.[sessionId]?.title ?? list?.byId?.[sessionId]?.displayTitle ?? null
+  );
+  if (typeof title !== "string" || !title.startsWith(TITLE_MARKER)) return null;
+  return h("span", { title: TITLE_MARKER, style: { display: "inline-flex" } }, h(FeishuGlyph));
+}
 var index_default = {
   // `remote` and its two namespaces are separate Cordis services: the container
   // alone cannot read a namespace, and a runtime ctx.inject never resolves one.
@@ -1043,6 +1081,26 @@ var index_default = {
         )
       ),
       "feishu-agent: plugin row config page"
+    );
+    ctx.effect(
+      () => ctx.slots.inject(
+        "sidebar.session.row.leading",
+        () => ctx.slots.register(
+          { name: "sidebar.session.row.leading", id: "feishu-agent-source", order: 10, locale: NS },
+          SessionRowLeading
+        )
+      ),
+      "feishu-agent: session row leading mark"
+    );
+    ctx.effect(
+      () => ctx.slots.inject(
+        "sidebar.session.row.trailing",
+        () => ctx.slots.register(
+          { name: "sidebar.session.row.trailing", id: "feishu-agent-source", order: 10, locale: NS },
+          SessionRowTrailing
+        )
+      ),
+      "feishu-agent: session row trailing mark"
     );
     ctx.effect(
       () => ctx.configForms.whileServed(

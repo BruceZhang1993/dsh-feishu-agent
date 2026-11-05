@@ -1266,6 +1266,73 @@ function SettingsSectionPage(props) {
   }));
 }
 
+/** Prefix the Host half pins onto every Session it creates. */
+const TITLE_MARKER = '飞书';
+
+/**
+ * The Feishu mark shown in a Session row's leading cell.
+ *
+ * The sidebar seat renders only while the row is idle, which is exactly when a
+ * source glyph is useful: an activity dot outranks it otherwise.
+ *
+ * @returns {object} React element.
+ */
+function FeishuGlyph() {
+  return h(
+    'svg',
+    {
+      width: 14,
+      height: 14,
+      viewBox: '0 0 24 24',
+      'aria-hidden': 'true',
+      focusable: 'false',
+      style: { display: 'block' },
+    },
+    h('rect', { x: 1, y: 1, width: 22, height: 22, rx: 6, fill: '#3370ff' }),
+    h('path', {
+      d: 'M7 9.2h10a1.6 1.6 0 0 1 1.6 1.6v3.4a1.6 1.6 0 0 1-1.6 1.6h-5.2l-3.1 2.5v-2.5H7a1.6 1.6 0 0 1-1.6-1.6v-3.4A1.6 1.6 0 0 1 7 9.2Z',
+      fill: 'none',
+      stroke: '#fff',
+      strokeWidth: 1.6,
+      strokeLinejoin: 'round',
+    }),
+  );
+}
+
+/**
+ * Leading decoration of one Session row.
+ *
+ * Reads the row's title from the Session list and renders the Feishu mark when
+ * the Host half pinned its marker. Nothing is bound or retained: the component
+ * addresses the Session by the id it is handed.
+ *
+ * @param {object} props - row props plus the list selector hook.
+ * @returns {object|null} React element.
+ */
+function SessionRowLeading(props) {
+  const sessionId = props.sessionId;
+  const title = props.useSessions(
+    (list) => list?.byId?.[sessionId]?.title ?? list?.byId?.[sessionId]?.displayTitle ?? null,
+  );
+  if (typeof title !== 'string' || !title.startsWith(TITLE_MARKER)) return null;
+  return h(FeishuGlyph);
+}
+
+/**
+ * Icon that identifies the Session's source in the row's trailing cell.
+ *
+ * @param {object} props - row props plus the list selector hook.
+ * @returns {object|null} React element.
+ */
+function SessionRowTrailing(props) {
+  const sessionId = props.sessionId;
+  const title = props.useSessions(
+    (list) => list?.byId?.[sessionId]?.title ?? list?.byId?.[sessionId]?.displayTitle ?? null,
+  );
+  if (typeof title !== 'string' || !title.startsWith(TITLE_MARKER)) return null;
+  return h('span', { title: TITLE_MARKER, style: { display: 'inline-flex' } }, h(FeishuGlyph));
+}
+
 export default {
   // `remote` and its two namespaces are separate Cordis services: the container
   // alone cannot read a namespace, and a runtime ctx.inject never resolves one.
@@ -1311,6 +1378,31 @@ export default {
           ),
         ),
       'feishu-agent: plugin row config page',
+    );
+
+    // Source decoration for the Session rows this plugin creates. Registered
+    // unconditionally: the occupants decide per row from the pinned title, so
+    // a deployment with no Feishu Sessions pays nothing.
+    ctx.effect(
+      () =>
+        ctx.slots.inject('sidebar.session.row.leading', () =>
+          ctx.slots.register(
+            { name: 'sidebar.session.row.leading', id: 'feishu-agent-source', order: 10, locale: NS },
+            SessionRowLeading,
+          ),
+        ),
+      'feishu-agent: session row leading mark',
+    );
+
+    ctx.effect(
+      () =>
+        ctx.slots.inject('sidebar.session.row.trailing', () =>
+          ctx.slots.register(
+            { name: 'sidebar.session.row.trailing', id: 'feishu-agent-source', order: 10, locale: NS },
+            SessionRowTrailing,
+          ),
+        ),
+      'feishu-agent: session row trailing mark',
     );
 
     // A first-class Settings section, so the configuration is reachable from the
