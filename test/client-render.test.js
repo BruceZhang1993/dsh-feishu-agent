@@ -359,7 +359,9 @@ test('a Session row is decorated only when its title carries the Feishu marker',
   const useSessions = (selector) => selector({ byId: rows });
 
   const feishuRow = renderToStaticMarkup(createElement(leading.component, { sessionId: 'session-feishu', useSessions }));
-  assert.match(feishuRow, /<svg/);
+  // The row mark is the real Feishu artwork, inlined as a data URI.
+  assert.match(feishuRow, /<img[^>]+src="data:image\/png;base64,/);
+  assert.match(feishuRow, /width="14"/);
   const localRow = renderToStaticMarkup(createElement(leading.component, { sessionId: 'session-local', useSessions }));
   assert.equal(localRow, '');
   const untitledRow = renderToStaticMarkup(createElement(leading.component, { sessionId: 'session-untitled', useSessions }));

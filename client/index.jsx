@@ -16,6 +16,7 @@
 
 import React from 'react';
 
+import { FEISHU_LOGO_DATA_URI } from './feishu-logo.js';
 import { buildSaveOps } from './save-ops.js';
 
 const h = React.createElement;
@@ -1272,31 +1273,24 @@ const TITLE_MARKER = '飞书';
 /**
  * The Feishu mark shown in a Session row's leading cell.
  *
- * The sidebar seat renders only while the row is idle, which is exactly when a
- * source glyph is useful: an activity dot outranks it otherwise.
+ * Rendered as an image rather than a hand-drawn path so the row carries the
+ * real brand mark. The sidebar seat renders only while the row is idle, which
+ * is exactly when a source glyph is useful: an activity dot outranks it
+ * otherwise.
  *
+ * @param {{ size?: number }} [props] - glyph size in CSS pixels.
  * @returns {object} React element.
  */
-function FeishuGlyph() {
-  return h(
-    'svg',
-    {
-      width: 14,
-      height: 14,
-      viewBox: '0 0 24 24',
-      'aria-hidden': 'true',
-      focusable: 'false',
-      style: { display: 'block' },
-    },
-    h('rect', { x: 1, y: 1, width: 22, height: 22, rx: 6, fill: '#3370ff' }),
-    h('path', {
-      d: 'M7 9.2h10a1.6 1.6 0 0 1 1.6 1.6v3.4a1.6 1.6 0 0 1-1.6 1.6h-5.2l-3.1 2.5v-2.5H7a1.6 1.6 0 0 1-1.6-1.6v-3.4A1.6 1.6 0 0 1 7 9.2Z',
-      fill: 'none',
-      stroke: '#fff',
-      strokeWidth: 1.6,
-      strokeLinejoin: 'round',
-    }),
-  );
+function FeishuGlyph({ size = 14 }) {
+  return h('img', {
+    src: FEISHU_LOGO_DATA_URI,
+    width: size,
+    height: size,
+    alt: '',
+    'aria-hidden': 'true',
+    draggable: false,
+    style: { display: 'block', objectFit: 'contain' },
+  });
 }
 
 /**
