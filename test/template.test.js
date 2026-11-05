@@ -47,8 +47,8 @@ test('renderTemplate turns the section markers into element_id and drops empty s
   assert.equal(card.schema, '2.0');
   assert.equal(card.header.template, 'blue');
   assert.equal(card.header.title.content, '⏳ 处理中');
-  // Every empty section dropped, leaving only the template's own separator.
-  assert.deepEqual(card.body.elements.map((element) => element.element_id ?? element.tag), ['hr']);
+  // Every empty section dropped: nothing in the body at all.
+  assert.deepEqual(card.body.elements, []);
   // The marker `id` must never reach Feishu: 2.0 rejects unknown properties.
   for (const element of card.body.elements) assert.equal(element.id, undefined);
 });
@@ -204,6 +204,6 @@ test('resolveTemplate falls back to the default on a broken override', () => {
 
 test('resolveTemplate reads a named built-in', () => {
   const resolved = resolveTemplate({ templateInline: { get: () => '' }, template: { get: () => 'minimal' } });
-  // hr + result + footer, with no progress row.
-  assert.equal(resolved.body.elements.length, 3);
+  // result + footer only: no progress row and no divider.
+  assert.equal(resolved.body.elements.length, 2);
 });
