@@ -333,19 +333,13 @@ var PageBoundary = class extends import_react.default.Component {
     return this.props.children;
   }
 };
-function FeishuAgentPage(props) {
-  const t = typeof props.t === "function" ? props.t : (key) => key;
-  const form = props.form;
+function FeishuAgentBody({ state, mutate, t }) {
   const [advanced, setAdvanced] = import_react.default.useState(false);
   const [draft, setDraft] = import_react.default.useState({});
   const [busy, setBusy] = import_react.default.useState(false);
   const [failed, setFailed] = import_react.default.useState(false);
   const [savedAt, setSavedAt] = import_react.default.useState(0);
-  if (props.view === "summary") {
-    return h("div", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("description"));
-  }
-  if (!form) return null;
-  const state = form.state;
+  if (!state) return null;
   if (state.status === "unavailable") {
     return h("div", { style: { padding: 16, fontSize: 13, color: "var(--dsw-alias-label-secondary)" } }, t("unavailable"));
   }
@@ -378,7 +372,7 @@ function FeishuAgentPage(props) {
         setSavedAt(Date.now());
         return;
       }
-      const accepted = await form.mutate(ops);
+      const accepted = await mutate(ops);
       if (accepted) {
         setDraft({});
         setSavedAt(Date.now());
@@ -682,10 +676,25 @@ function FeishuAgentPage(props) {
     )
   );
 }
+function PluginRowConfigPage(props) {
+  const t = typeof props.t === "function" ? props.t : (key) => key;
+  if (props.view === "summary") {
+    return h("div", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("description"));
+  }
+  const form = props.form;
+  if (!form) return null;
+  return h(PageBoundary, null, h(FeishuAgentBody, { state: form.state, mutate: form.mutate, t }));
+}
+function SettingsSectionPage(props) {
+  const t = typeof props.t === "function" ? props.t : (key) => key;
+  const state = props.useConfig((snapshot) => snapshot);
+  return h(PageBoundary, null, h(FeishuAgentBody, { state, mutate: props.mutate, t }));
+}
 var index_default = {
   inject: ["slots", "configForms", "locale"],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), "feishu-agent: settings dictionaries");
+    const form = ctx.configForms.get(ENTRY_ID);
     ctx.effect(
       () => ctx.configForms.whileServed(
         [ENTRY_ID],
@@ -697,11 +706,34 @@ var index_default = {
               key: `dsh-feishu-agent#${ENTRY_ID}`,
               locale: NS
             },
-            (props) => h(PageBoundary, null, h(FeishuAgentPage, props))
+            PluginRowConfigPage
           )
         )
       ),
-      "feishu-agent: settings page"
+      "feishu-agent: plugin row config page"
+    );
+    ctx.effect(
+      () => ctx.configForms.whileServed(
+        [ENTRY_ID],
+        () => ctx.slots.inject(
+          "settings.section",
+          () => ctx.slots.register(
+            {
+              name: "settings.section",
+              id: ENTRY_ID,
+              order: 22,
+              label: () => ctx.locale.resolveText({ zh: "\u98DE\u4E66 Agent", en: "Feishu agent" }),
+              locale: NS,
+              inject: () => ({
+                hooks: { config: form },
+                mutate: (ops) => form.mutate(ops)
+              })
+            },
+            SettingsSectionPage
+          )
+        )
+      ),
+      "feishu-agent: settings section"
     );
   }
 };

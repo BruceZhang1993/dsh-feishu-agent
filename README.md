@@ -39,7 +39,14 @@
 dsh plugin --profile <profile> add /path/to/dsh-feishu-agent
 ```
 
-或在 Harness 里用插件管理器安装这个目录。安装后在 **插件 → Feishu agent** 的配置页填 App ID / App Secret（也可以设 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 环境变量）。
+或在 Harness 里用插件管理器安装这个目录。
+
+安装后的配置入口有两个，内容相同：
+
+- **设置 → 飞书 Agent**（左侧设置导航里的一级页面，推荐）
+- 设置 → 插件 → 已安装 → `dsh-feishu-agent` → `feishu-agent` 行 → 配置
+
+在里面填 App ID / App Secret，也可以改用 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 环境变量。
 
 ## 配置
 

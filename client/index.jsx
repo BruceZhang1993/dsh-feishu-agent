@@ -357,25 +357,27 @@ class PageBoundary extends React.Component {
 }
 
 /**
- * The configuration page.
- * @param {object} props - slot props carrying the Host form.
+ * The configuration body, shared by both entry points.
+ *
+ * Two slots can show this page: the plugin row's own configuration page and a
+ * top-level settings section. They differ only in how the Host form reaches the
+ * component (a `form` prop versus a synthesized `useConfig` hook), so the body
+ * takes the resolved snapshot and write function rather than the form object.
+ *
+ * @param {object} props - resolved page props.
+ * @param {object} props.state - form snapshot.
+ * @param {(ops: object[]) => Promise<boolean>} props.mutate - write function.
+ * @param {(key: string) => string} props.t - locale lookup.
  * @returns {object|null} React element.
  */
-function FeishuAgentPage(props) {
-  const t = typeof props.t === 'function' ? props.t : (key) => key;
-  const form = props.form;
+function FeishuAgentBody({ state, mutate, t }) {
   const [advanced, setAdvanced] = React.useState(false);
   const [draft, setDraft] = React.useState({});
   const [busy, setBusy] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
   const [savedAt, setSavedAt] = React.useState(0);
 
-  if (props.view === 'summary') {
-    return h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, t('description'));
-  }
-  if (!form) return null;
-
-  const state = form.state;
+  if (!state) return null;
   if (state.status === 'unavailable') {
     return h('div', { style: { padding: 16, fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } }, t('unavailable'));
   }
@@ -426,7 +428,7 @@ function FeishuAgentPage(props) {
         setSavedAt(Date.now());
         return;
       }
-      const accepted = await form.mutate(ops);
+      const accepted = await mutate(ops);
       if (accepted) {
         setDraft({});
         setSavedAt(Date.now());
@@ -795,12 +797,44 @@ function FeishuAgentPage(props) {
   );
 }
 
+/**
+ * Page rendered on the plugin row's own configuration page in Plugins.
+ * @param {object} props - slot props carrying the Host form.
+ * @returns {object|null} React element.
+ */
+function PluginRowConfigPage(props) {
+  const t = typeof props.t === 'function' ? props.t : (key) => key;
+  if (props.view === 'summary') {
+    return h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, t('description'));
+  }
+  const form = props.form;
+  if (!form) return null;
+  return h(PageBoundary, null, h(FeishuAgentBody, { state: form.state, mutate: form.mutate, t }));
+}
+
+/**
+ * Page rendered as a top-level Settings section.
+ *
+ * This is the discoverable seat: Settings → Feishu agent. The section slot hands
+ * a component the form through the injected hooks compartment, so the snapshot
+ * arrives as `useConfig`.
+ *
+ * @param {object} props - section props.
+ * @returns {object|null} React element.
+ */
+function SettingsSectionPage(props) {
+  const t = typeof props.t === 'function' ? props.t : (key) => key;
+  const state = props.useConfig((snapshot) => snapshot);
+  return h(PageBoundary, null, h(FeishuAgentBody, { state, mutate: props.mutate, t }));
+}
+
 export default {
   inject: ['slots', 'configForms', 'locale'],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'feishu-agent: settings dictionaries');
 
-    // The page follows the Host namespace: an inactive plugin leaves no trace.
+    const form = ctx.configForms.get(ENTRY_ID);
+    // The row's own configuration page in Plugins, for anyone already there.
     ctx.effect(
       () =>
         ctx.configForms.whileServed([ENTRY_ID], () =>
@@ -811,11 +845,36 @@ export default {
                 key: `dsh-feishu-agent#${ENTRY_ID}`,
                 locale: NS,
               },
-              (props) => h(PageBoundary, null, h(FeishuAgentPage, props)),
+              PluginRowConfigPage,
             ),
           ),
         ),
-      'feishu-agent: settings page',
+      'feishu-agent: plugin row config page',
+    );
+
+    // A first-class Settings section, so the configuration is reachable from the
+    // settings navigation instead of only from the plugin's own row.
+    ctx.effect(
+      () =>
+        ctx.configForms.whileServed([ENTRY_ID], () =>
+          ctx.slots.inject('settings.section', () =>
+            ctx.slots.register(
+              {
+                name: 'settings.section',
+                id: ENTRY_ID,
+                order: 22,
+                label: () => ctx.locale.resolveText({ zh: '飞书 Agent', en: 'Feishu agent' }),
+                locale: NS,
+                inject: () => ({
+                  hooks: { config: form },
+                  mutate: (ops) => form.mutate(ops),
+                }),
+              },
+              SettingsSectionPage,
+            ),
+          ),
+        ),
+      'feishu-agent: settings section',
     );
   },
 };
