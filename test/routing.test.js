@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { ConversationManager } from '../lib/session/manager.js';
+import { ConversationManager, feishuContextText } from '../lib/session/manager.js';
 import { SessionRegistry } from '../lib/session/registry.js';
 
 /** Config-shaped object backed by plain values. */
@@ -268,4 +268,33 @@ test('adopting twice for the same topic is a no-op', async () => {
   } finally {
     await cleanup();
   }
+});
+
+
+test('the context block names the conversation without inventing facts', () => {
+  const text = feishuContextText({
+    event: { chatType: 'group', chatId: 'oc_g', threadId: 'omt_1', senderOpenId: 'ou_a' },
+    chatName: '工单排查群',
+    chatMode: 'topic',
+    guidance: '单次排查限 20 分钟。',
+    botName: 'Fairy',
+  });
+  assert.match(text, /<feishu-conversation>/);
+  assert.match(text, /机器人：Fairy/);
+  assert.match(text, /会话类型：群聊（话题）/);
+  assert.match(text, /会话名称：工单排查群/);
+  assert.match(text, /话题 ID：omt_1/);
+  assert.match(text, /发送者 open_id：ou_a/);
+  assert.match(text, /群聊里的回复其他成员可见/);
+  assert.match(text, /单次排查限 20 分钟/);
+});
+
+test('a direct message omits the group-visibility warning and unknown fields', () => {
+  const text = feishuContextText({
+    event: { chatType: 'p2p', chatId: 'oc_1', senderOpenId: 'ou_a' },
+  });
+  assert.match(text, /会话类型：私聊/);
+  assert.doesNotMatch(text, /其他成员可见/);
+  assert.doesNotMatch(text, /会话名称：/);
+  assert.doesNotMatch(text, /话题 ID：/);
 });
