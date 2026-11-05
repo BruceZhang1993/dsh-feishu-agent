@@ -78,6 +78,7 @@ var EN = {
   agentPresetHint: "Empty uses the deployment default. A PTC preset exposes run_code sub-calls in the card.",
   followDefault: "Follow the DSH default",
   loadingChoices: "Loading choices\u2026",
+  catalogUnavailable: "The model catalog could not be read, so provider, model and preset are typed by hand.",
   notAvailable: "not currently available",
   providerHint: "Only providers the deployment can route to are listed.",
   modelHintGrouped: "Grouped by provider; choosing a model also records its provider.",
@@ -176,6 +177,7 @@ var ZH = {
   agentPresetHint: "\u7559\u7A7A\u4F7F\u7528\u90E8\u7F72\u9ED8\u8BA4\u3002PTC \u7C7B preset \u4F1A\u5728\u5361\u7247\u91CC\u5C55\u5F00 run_code \u5B50\u8C03\u7528\u3002",
   followDefault: "\u8DDF\u968F DSH \u9ED8\u8BA4",
   loadingChoices: "\u6B63\u5728\u52A0\u8F7D\u53EF\u9009\u9879\u2026",
+  catalogUnavailable: "\u8BFB\u4E0D\u5230\u6A21\u578B\u76EE\u5F55\uFF0CProvider / \u6A21\u578B / Preset \u6539\u4E3A\u624B\u52A8\u586B\u5199",
   notAvailable: "\u5F53\u524D\u4E0D\u53EF\u7528",
   providerHint: "\u53EA\u5217\u51FA\u5F53\u524D\u90E8\u7F72\u5B9E\u9645\u53EF\u8DEF\u7531\u7684 Provider\u3002",
   modelHintGrouped: "\u6309 Provider \u5206\u7EC4\uFF1B\u9009\u4E2D\u6A21\u578B\u4F1A\u540C\u65F6\u8BB0\u5F55\u5B83\u7684 Provider\u3002",
@@ -327,6 +329,7 @@ function Section({ title, children }) {
     children
   );
 }
+var pluginSources = { form: null, catalog: null };
 var EMPTY_STORE = { getSnapshot: () => null, subscribe: () => () => {
 } };
 function useStoreSnapshot(store) {
@@ -336,27 +339,28 @@ function useStoreSnapshot(store) {
   return import_react.default.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 function usePageSources(props) {
-  const configStore = props.configForm ?? null;
-  const catalogStore = props.catalogStore ?? null;
+  const configStore = props.configForm ?? pluginSources.form ?? null;
+  const catalogStore = props.catalogStore ?? pluginSources.catalog?.store ?? null;
   const subscribedState = useStoreSnapshot(configStore);
   const subscribedCatalog = useStoreSnapshot(catalogStore);
   const [fallbackState, setFallbackState] = import_react.default.useState(
     () => configStore ? null : typeof props.peekConfig === "function" ? props.peekConfig() : null
   );
   const [fallbackCatalog, setFallbackCatalog] = import_react.default.useState(
-    () => catalogStore ? null : typeof props.peekCatalog === "function" ? props.peekCatalog() : null
+    () => catalogStore ? null : typeof props.peekCatalog === "function" ? props.peekCatalog() : pluginSources.catalog?.store.getSnapshot() ?? null
   );
   import_react.default.useEffect(() => {
     if (configStore) return;
     if (typeof props.peekConfig === "function") setFallbackState(props.peekConfig());
   }, [configStore]);
+  const loadCatalog = typeof props.loadCatalog === "function" ? props.loadCatalog : pluginSources.catalog?.load;
+  const peekCatalog = typeof props.peekCatalog === "function" ? props.peekCatalog : () => pluginSources.catalog?.store.getSnapshot() ?? null;
   import_react.default.useEffect(() => {
-    if (catalogStore) return;
-    if (typeof props.loadCatalog !== "function") return;
+    if (typeof loadCatalog !== "function") return;
     let cancelled = false;
-    Promise.resolve(props.loadCatalog()).then(
+    Promise.resolve(loadCatalog()).then(
       () => {
-        if (!cancelled && typeof props.peekCatalog === "function") setFallbackCatalog(props.peekCatalog());
+        if (!cancelled) setFallbackCatalog(peekCatalog());
       },
       () => {
       }
@@ -364,7 +368,7 @@ function usePageSources(props) {
     return () => {
       cancelled = true;
     };
-  }, [catalogStore]);
+  }, [catalogStore, loadCatalog]);
   const refresh = import_react.default.useCallback(() => {
     if (typeof props.peekConfig === "function") setFallbackState(props.peekConfig());
   }, []);
@@ -824,6 +828,14 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
       modelField(),
       effortField(),
       presetField(),
+      catalog?.error ? h(
+        "div",
+        {
+          role: "status",
+          style: { marginBottom: 14, fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" }
+        },
+        `${t("catalogUnavailable")}\uFF08${catalog.error}\uFF09`
+      ) : null,
       h(
         "div",
         { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
@@ -971,7 +983,7 @@ function PluginRowConfigPage(props) {
     return h("div", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, t("description"));
   }
   const resolvedState = state ?? (form ? form.state : null);
-  const mutate = typeof props.mutate === "function" ? props.mutate : form?.mutate;
+  const mutate = typeof props.mutate === "function" ? props.mutate : form?.mutate ?? ((ops) => pluginSources.form?.mutate(ops));
   if (!resolvedState || typeof mutate !== "function") {
     return h("div", { style: { padding: 16, fontSize: 13, color: "var(--dsw-alias-label-secondary)" } }, t("unavailable"));
   }
@@ -987,12 +999,13 @@ function PluginRowConfigPage(props) {
 function SettingsSectionPage(props) {
   const t = typeof props.t === "function" ? props.t : (key) => key;
   const { state, catalog, refresh } = usePageSources(props);
-  if (!state || typeof props.mutate !== "function") {
+  const mutate = typeof props.mutate === "function" ? props.mutate : (ops) => pluginSources.form?.mutate(ops);
+  if (!state || typeof mutate !== "function") {
     return h("div", { style: { padding: 16, fontSize: 13, color: "var(--dsw-alias-label-secondary)" } }, t("unavailable"));
   }
   return h(PageBoundary, null, h(FeishuAgentBody, {
     state,
-    mutate: props.mutate,
+    mutate,
     t,
     catalog,
     loadCatalog: props.loadCatalog,
@@ -1005,6 +1018,8 @@ var index_default = {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), "feishu-agent: settings dictionaries");
     const form = ctx.configForms.get(ENTRY_ID);
     const catalog = createCatalog(ctx);
+    pluginSources.form = form;
+    pluginSources.catalog = catalog;
     ctx.effect(
       () => ctx.configForms.whileServed(
         [ENTRY_ID],

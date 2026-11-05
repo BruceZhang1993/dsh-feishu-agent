@@ -335,6 +335,28 @@ test('a store whose subscribe is a prototype method using this still works', asy
   assert.match(html, /Model pool/);
 });
 
+test('selectors render even when the seat delivers no inject face at all', async () => {
+  const plugin = await loadClientPlugin();
+  const form = snapshotStore(formSnapshot(defaultValues()));
+  const catalog = snapshotStore({ status: 'ready', models: null, presets: null, error: null });
+  const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
+  plugin.apply(ctx);
+  const section = registrations.find((entry) => entry.options.name === 'settings.section');
+  // Load through the same catalog instance the page falls back to.
+  await section.options.inject().loadCatalog();
+
+  // Exactly what the observed live seat provides: the locale seat and the
+  // section's own owner props. No `inject` members.
+  const html = renderToStaticMarkup(
+    createElement(section.component, { t: (key) => key }),
+  );
+  assert.match(html, /<select/, 'the page still renders selectors');
+  assert.match(html, /appId/);
+  // Real catalog data reached the page through the module-scope fallback.
+  assert.match(html, /Model pool/);
+  assert.match(html, /PTC mode/);
+});
+
 test('the page renders from a one-shot read when the seat delivers no store', async () => {
   const plugin = await loadClientPlugin();
   const form = snapshotStore(formSnapshot(defaultValues()));

@@ -60,6 +60,8 @@ const EN = {
   agentPresetHint: 'Empty uses the deployment default. A PTC preset exposes run_code sub-calls in the card.',
   followDefault: 'Follow the DSH default',
   loadingChoices: 'Loading choices…',
+  catalogUnavailable:
+    'The model catalog could not be read, so provider, model and preset are typed by hand.',
   notAvailable: 'not currently available',
   providerHint: 'Only providers the deployment can route to are listed.',
   modelHintGrouped: 'Grouped by provider; choosing a model also records its provider.',
@@ -160,6 +162,7 @@ const ZH = {
   agentPresetHint: '留空使用部署默认。PTC 类 preset 会在卡片里展开 run_code 子调用。',
   followDefault: '跟随 DSH 默认',
   loadingChoices: '正在加载可选项…',
+  catalogUnavailable: '读不到模型目录，Provider / 模型 / Preset 改为手动填写',
   notAvailable: '当前不可用',
   providerHint: '只列出当前部署实际可路由的 Provider。',
   modelHintGrouped: '按 Provider 分组；选中模型会同时记录它的 Provider。',
@@ -344,6 +347,17 @@ function Section({ title, children }) {
   );
 }
 
+/**
+ * The slot seats deliver an entry's `inject` face inconsistently: the same
+ * registration returns props on one surface and not on another. The page and
+ * `apply` share one module instance, so the plugin keeps its own handles in
+ * module scope and the component falls back to them. Props still win when they
+ * arrive, so an injected store stays authoritative where the seat supports it.
+ *
+ * @type {{ form: object|null, catalog: { store: object, load: () => Promise<void> }|null }}
+ */
+const pluginSources = { form: null, catalog: null };
+
 /** Stable no-op store, so the snapshot hook is always called unconditionally. */
 const EMPTY_STORE = { getSnapshot: () => null, subscribe: () => () => {} };
 
@@ -383,8 +397,8 @@ function useStoreSnapshot(store) {
  * @returns {{ state: object|null, catalog: object|null, refresh: () => void }} resolved sources.
  */
 function usePageSources(props) {
-  const configStore = props.configForm ?? null;
-  const catalogStore = props.catalogStore ?? null;
+  const configStore = props.configForm ?? pluginSources.form ?? null;
+  const catalogStore = props.catalogStore ?? pluginSources.catalog?.store ?? null;
   const subscribedState = useStoreSnapshot(configStore);
   const subscribedCatalog = useStoreSnapshot(catalogStore);
   // Seeded lazily during render, so a seat that delivers no store still paints
@@ -393,7 +407,9 @@ function usePageSources(props) {
     configStore ? null : typeof props.peekConfig === 'function' ? props.peekConfig() : null,
   );
   const [fallbackCatalog, setFallbackCatalog] = React.useState(() =>
-    catalogStore ? null : typeof props.peekCatalog === 'function' ? props.peekCatalog() : null,
+    catalogStore ? null : typeof props.peekCatalog === 'function'
+      ? props.peekCatalog()
+      : pluginSources.catalog?.store.getSnapshot() ?? null,
   );
 
   React.useEffect(() => {
@@ -401,20 +417,22 @@ function usePageSources(props) {
     if (typeof props.peekConfig === 'function') setFallbackState(props.peekConfig());
   }, [configStore]);
 
+  const loadCatalog = typeof props.loadCatalog === 'function' ? props.loadCatalog : pluginSources.catalog?.load;
+  const peekCatalog = typeof props.peekCatalog === 'function' ? props.peekCatalog : () => pluginSources.catalog?.store.getSnapshot() ?? null;
+
   React.useEffect(() => {
-    if (catalogStore) return;
-    if (typeof props.loadCatalog !== 'function') return;
+    if (typeof loadCatalog !== 'function') return;
     let cancelled = false;
-    Promise.resolve(props.loadCatalog()).then(
+    Promise.resolve(loadCatalog()).then(
       () => {
-        if (!cancelled && typeof props.peekCatalog === 'function') setFallbackCatalog(props.peekCatalog());
+        if (!cancelled) setFallbackCatalog(peekCatalog());
       },
       () => {},
     );
     return () => {
       cancelled = true;
     };
-  }, [catalogStore]);
+  }, [catalogStore, loadCatalog]);
 
   const refresh = React.useCallback(() => {
     if (typeof props.peekConfig === 'function') setFallbackState(props.peekConfig());
@@ -1060,6 +1078,16 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
       modelField(),
       effortField(),
       presetField(),
+      catalog?.error
+        ? h(
+            'div',
+            {
+              role: 'status',
+              style: { marginBottom: 14, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
+            },
+            `${t('catalogUnavailable')}（${catalog.error}）`,
+          )
+        : null,
       h(
         'div',
         { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 } },
@@ -1226,7 +1254,7 @@ function PluginRowConfigPage(props) {
   }
   // Without the injected form, fall back to the owner-supplied snapshot pair.
   const resolvedState = state ?? (form ? form.state : null);
-  const mutate = typeof props.mutate === 'function' ? props.mutate : form?.mutate;
+  const mutate = typeof props.mutate === 'function' ? props.mutate : form?.mutate ?? ((ops) => pluginSources.form?.mutate(ops));
   if (!resolvedState || typeof mutate !== 'function') {
     return h('div', { style: { padding: 16, fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } }, t('unavailable'));
   }
@@ -1253,12 +1281,13 @@ function PluginRowConfigPage(props) {
 function SettingsSectionPage(props) {
   const t = typeof props.t === 'function' ? props.t : (key) => key;
   const { state, catalog, refresh } = usePageSources(props);
-  if (!state || typeof props.mutate !== 'function') {
+  const mutate = typeof props.mutate === 'function' ? props.mutate : (ops) => pluginSources.form?.mutate(ops);
+  if (!state || typeof mutate !== 'function') {
     return h('div', { style: { padding: 16, fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } }, t('unavailable'));
   }
   return h(PageBoundary, null, h(FeishuAgentBody, {
     state,
-    mutate: props.mutate,
+    mutate,
     t,
     catalog,
     loadCatalog: props.loadCatalog,
@@ -1273,6 +1302,8 @@ export default {
 
     const form = ctx.configForms.get(ENTRY_ID);
     const catalog = createCatalog(ctx);
+    pluginSources.form = form;
+    pluginSources.catalog = catalog;
     // The row's own configuration page in Plugins, for anyone already there.
     ctx.effect(
       () =>
