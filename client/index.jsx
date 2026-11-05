@@ -51,7 +51,6 @@ const EN = {
   session: 'New session defaults',
   workspace: 'Workspace',
   workspaceHint: 'Absolute directory. Empty uses the DSH default workspace.',
-  provider: 'Model provider',
   model: 'Model',
   modelHint: 'Empty follows the DSH default model.',
   reasoningEffort: 'Thinking effort',
@@ -63,7 +62,6 @@ const EN = {
   catalogUnavailable:
     'The model catalog could not be read, so provider, model and preset are typed by hand.',
   notAvailable: 'not currently available',
-  providerHint: 'Only providers the deployment can route to are listed.',
   modelHintGrouped: 'Grouped by provider; choosing a model also records its provider.',
   reasoningEffortHintFallback: 'The selected model does not advertise a thinking level; the usual values are offered.',
   presetBroken: 'cannot compose a session',
@@ -153,7 +151,6 @@ const ZH = {
   session: '新会话默认值',
   workspace: '工作区',
   workspaceHint: '绝对路径。留空使用 DSH 默认工作区。',
-  provider: '模型 Provider',
   model: '模型',
   modelHint: '留空跟随 DSH 默认模型。',
   reasoningEffort: '思考强度',
@@ -164,7 +161,6 @@ const ZH = {
   loadingChoices: '正在加载可选项…',
   catalogUnavailable: '读不到模型目录，Provider / 模型 / Preset 改为手动填写',
   notAvailable: '当前不可用',
-  providerHint: '只列出当前部署实际可路由的 Provider。',
   modelHintGrouped: '按 Provider 分组；选中模型会同时记录它的 Provider。',
   reasoningEffortHintFallback: '所选模型没有声明思考档位，这里给出常见取值。',
   presetBroken: '无法组成会话',
@@ -799,47 +795,13 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
     return null;
   };
 
-  /** Provider selector: only routes the catalog reports as routable. */
-  const providerField = () => {
-    if (!Array.isArray(modelCatalog?.groups)) {
-      return catalogReady
-        ? textField(['session', 'provider'], t('provider'), t('providerHint'))
-        : loadingField(t('provider'), t('providerHint'));
-    }
-    const options = [['', t('followDefault')], ...groups.map((group) => [group.id, group.name || group.id])];
-    if (selectedProvider && !groups.some((group) => group.id === selectedProvider)) {
-      options.push([selectedProvider, `${selectedProvider}（${t('notAvailable')}）`]);
-    }
-    return h(
-      Field,
-      { label: t('provider'), hint: t('providerHint') },
-      h(
-        'select',
-        {
-          value: selectedProvider,
-          disabled,
-          onChange: (event) => {
-            const nextProvider = event.target.value;
-            // A provider change usually invalidates the model, so clear it in
-            // the same batch unless the current model still belongs there.
-            const stillValid = nextProvider
-              ? (groups.find((group) => group.id === nextProvider)?.models ?? []).some((model) => model.id === selectedModel)
-              : true;
-            setDraft((currentDraft) => ({
-              ...currentDraft,
-              'session.provider': nextProvider,
-              ...(stillValid ? {} : { 'session.model': '' }),
-            }));
-            setFailed(false);
-          },
-          style: inputStyle,
-        },
-        ...options.map(([value, label]) => h('option', { key: value, value }, label)),
-      ),
-    );
-  };
-
-  /** Model selector: grouped by provider; a pick sets both fields at once. */
+  /**
+   * The model selector: provider and model are one choice.
+   *
+   * A route is the pair, so offering two dropdowns let the page represent
+   * combinations that do not exist. Grouping by provider keeps the list
+   * navigable while a single pick records both fields.
+   */
   const modelField = () => {
     if (!Array.isArray(modelCatalog?.groups)) {
       return catalogReady
@@ -848,55 +810,48 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
     }
     const SEP = '\u0000';
     /** @type {object[]} */
-    const options = [];
-    /** @type {string} */
-    let value = '';
+    const options = [h('option', { key: '__default', value: '' }, t('followDefault'))];
 
-    if (selectedProvider) {
-      const group = groups.find((candidate) => candidate.id === selectedProvider);
-      const models = group?.models ?? [];
-      options.push(h('option', { key: '__default', value: '' }, t('followDefault')));
-      for (const model of models) {
-        options.push(h('option', { key: model.id, value: model.id }, model.name || model.id));
-      }
-      const known = models.some((model) => model.id === selectedModel);
-      if (selectedModel && !known) {
-        options.push(h('option', { key: '__stale', value: selectedModel }, `${selectedModel}（${t('notAvailable')}）`));
-      }
-      value = selectedModel;
-    } else {
-      options.push(h('option', { key: '__default', value: '' }, t('followDefault')));
-      for (const group of groups) {
-        const models = group.models ?? [];
-        if (models.length === 0) continue;
-        options.push(
-          h(
-            'optgroup',
-            { key: group.id, label: group.name || group.id },
-            ...models.map((model) =>
-              h('option', { key: `${group.id}:${model.id}`, value: `${group.id}${SEP}${model.id}` }, model.name || model.id),
-            ),
+    for (const group of groups) {
+      const models = group.models ?? [];
+      if (models.length === 0) continue;
+      options.push(
+        h(
+          'optgroup',
+          { key: group.id, label: group.name || group.id },
+          ...models.map((model) =>
+            h('option', { key: `${group.id}:${model.id}`, value: `${group.id}${SEP}${model.id}` }, model.name || model.id),
           ),
+        ),
+      );
+    }
+
+    // The stored value may name a route this deployment no longer offers; show
+    // it as selected rather than silently snapping the selection to empty.
+    let value = '';
+    if (selectedProvider && selectedModel) {
+      value = `${selectedProvider}${SEP}${selectedModel}`;
+      const known = groups.some(
+        (group) => group.id === selectedProvider && (group.models ?? []).some((model) => model.id === selectedModel),
+      );
+      if (!known) {
+        options.push(
+          h('option', { key: '__stale', value }, `${selectedProvider} / ${selectedModel}（${t('notAvailable')}）`),
         );
       }
-      // A configured model with no provider recorded still needs to show as
-      // selected, so the pair is resolved back to its owning provider.
-      if (selectedModel) {
-        const match = findModel('', selectedModel);
-        if (match) value = `${match.provider}${SEP}${selectedModel}`;
-        else options.push(h('option', { key: '__stale', value: '' }, `${selectedModel}（${t('notAvailable')}）`));
-      }
+    } else if (selectedModel) {
+      const match = findModel('', selectedModel);
+      if (match) value = `${match.provider}${SEP}${selectedModel}`;
+      else options.push(h('option', { key: '__stale', value: '' }, `${selectedModel}（${t('notAvailable')}）`));
+    } else if (selectedProvider && !groups.some((group) => group.id === selectedProvider)) {
+      // A provider selected without a model: surface it so the pick is not lost.
+      options.push(h('option', { key: '__stale', value: '' }, `${selectedProvider} / —（${t('notAvailable')}）`));
     }
 
     const onChange = (event) => {
       const raw = event.target.value;
-      if (selectedProvider) {
-        setDraft((currentDraft) => ({ ...currentDraft, 'session.model': raw }));
-        setFailed(false);
-        return;
-      }
       if (raw === '') {
-        setDraft((currentDraft) => ({ ...currentDraft, 'session.model': '', 'session.provider': '' }));
+        setDraft((currentDraft) => ({ ...currentDraft, 'session.provider': '', 'session.model': '' }));
         setFailed(false);
         return;
       }
@@ -907,7 +862,7 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
 
     return h(
       Field,
-      { label: t('model'), hint: selectedProvider ? t('modelHint') : t('modelHintGrouped') },
+      { label: t('model'), hint: t('modelHintGrouped') },
       h('select', { value, disabled, onChange, style: inputStyle }, ...options),
     );
   };
@@ -1071,7 +1026,6 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
       Section,
       { title: t('session') },
       textField(['session', 'workspace'], t('workspace'), t('workspaceHint'), { placeholder: '/home/me/Projects/foo' }),
-      providerField(),
       modelField(),
       effortField(),
       presetField(),

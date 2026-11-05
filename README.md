@@ -54,7 +54,7 @@ dsh plugin --profile <profile> add /path/to/dsh-feishu-agent
 
 - **连接**：App ID / Secret、域名（飞书 / Lark）、SDK 日志级别。
 - **访问控制**：`open`（谁都能用）或 `allowlist`（只有列出的 open_id 与群）。群里默认只响应 @。
-- **新会话默认值**：工作区、provider/model、思考强度、Agent Preset、空闲释放时间、最大并发会话、执行中收到消息的处理方式。Provider、模型、思考强度、Preset 都是下拉选择：前三个来自部署实际可路由的模型目录（思考档位取自所选模型自己声明的档位），Preset 来自 Agent Preset 注册表；目录拿不到时这几项会退回文本框。
+- **新会话默认值**：工作区、provider/model、思考强度、Agent Preset、空闲释放时间、最大并发会话、执行中收到消息的处理方式。Provider 与模型合并成一个下拉（按 Provider 分组，选中即同时记录两者）；思考强度的选项取自所选模型自己声明的档位；Preset 来自 Agent Preset 注册表。目录拿不到时这几项会退回文本框。
 - **卡片**：两个折叠面板的开关与默认展开状态、保留字符数、最小更新间隔、五种状态的颜色、模板。
 - **审批与提问**：是否转发、等待秒数。
 - **附件**：是否落盘、目录、大小上限。

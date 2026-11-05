@@ -69,7 +69,6 @@ var EN = {
   session: "New session defaults",
   workspace: "Workspace",
   workspaceHint: "Absolute directory. Empty uses the DSH default workspace.",
-  provider: "Model provider",
   model: "Model",
   modelHint: "Empty follows the DSH default model.",
   reasoningEffort: "Thinking effort",
@@ -80,7 +79,6 @@ var EN = {
   loadingChoices: "Loading choices\u2026",
   catalogUnavailable: "The model catalog could not be read, so provider, model and preset are typed by hand.",
   notAvailable: "not currently available",
-  providerHint: "Only providers the deployment can route to are listed.",
   modelHintGrouped: "Grouped by provider; choosing a model also records its provider.",
   reasoningEffortHintFallback: "The selected model does not advertise a thinking level; the usual values are offered.",
   presetBroken: "cannot compose a session",
@@ -168,7 +166,6 @@ var ZH = {
   session: "\u65B0\u4F1A\u8BDD\u9ED8\u8BA4\u503C",
   workspace: "\u5DE5\u4F5C\u533A",
   workspaceHint: "\u7EDD\u5BF9\u8DEF\u5F84\u3002\u7559\u7A7A\u4F7F\u7528 DSH \u9ED8\u8BA4\u5DE5\u4F5C\u533A\u3002",
-  provider: "\u6A21\u578B Provider",
   model: "\u6A21\u578B",
   modelHint: "\u7559\u7A7A\u8DDF\u968F DSH \u9ED8\u8BA4\u6A21\u578B\u3002",
   reasoningEffort: "\u601D\u8003\u5F3A\u5EA6",
@@ -179,7 +176,6 @@ var ZH = {
   loadingChoices: "\u6B63\u5728\u52A0\u8F7D\u53EF\u9009\u9879\u2026",
   catalogUnavailable: "\u8BFB\u4E0D\u5230\u6A21\u578B\u76EE\u5F55\uFF0CProvider / \u6A21\u578B / Preset \u6539\u4E3A\u624B\u52A8\u586B\u5199",
   notAvailable: "\u5F53\u524D\u4E0D\u53EF\u7528",
-  providerHint: "\u53EA\u5217\u51FA\u5F53\u524D\u90E8\u7F72\u5B9E\u9645\u53EF\u8DEF\u7531\u7684 Provider\u3002",
   modelHintGrouped: "\u6309 Provider \u5206\u7EC4\uFF1B\u9009\u4E2D\u6A21\u578B\u4F1A\u540C\u65F6\u8BB0\u5F55\u5B83\u7684 Provider\u3002",
   reasoningEffortHintFallback: "\u6240\u9009\u6A21\u578B\u6CA1\u6709\u58F0\u660E\u601D\u8003\u6863\u4F4D\uFF0C\u8FD9\u91CC\u7ED9\u51FA\u5E38\u89C1\u53D6\u503C\u3002",
   presetBroken: "\u65E0\u6CD5\u7EC4\u6210\u4F1A\u8BDD",
@@ -583,87 +579,47 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
     }
     return null;
   };
-  const providerField = () => {
-    if (!Array.isArray(modelCatalog?.groups)) {
-      return catalogReady ? textField(["session", "provider"], t("provider"), t("providerHint")) : loadingField(t("provider"), t("providerHint"));
-    }
-    const options = [["", t("followDefault")], ...groups.map((group) => [group.id, group.name || group.id])];
-    if (selectedProvider && !groups.some((group) => group.id === selectedProvider)) {
-      options.push([selectedProvider, `${selectedProvider}\uFF08${t("notAvailable")}\uFF09`]);
-    }
-    return h(
-      Field,
-      { label: t("provider"), hint: t("providerHint") },
-      h(
-        "select",
-        {
-          value: selectedProvider,
-          disabled,
-          onChange: (event) => {
-            const nextProvider = event.target.value;
-            const stillValid = nextProvider ? (groups.find((group) => group.id === nextProvider)?.models ?? []).some((model) => model.id === selectedModel) : true;
-            setDraft((currentDraft) => ({
-              ...currentDraft,
-              "session.provider": nextProvider,
-              ...stillValid ? {} : { "session.model": "" }
-            }));
-            setFailed(false);
-          },
-          style: inputStyle
-        },
-        ...options.map(([value2, label]) => h("option", { key: value2, value: value2 }, label))
-      )
-    );
-  };
   const modelField = () => {
     if (!Array.isArray(modelCatalog?.groups)) {
       return catalogReady ? textField(["session", "model"], t("model"), t("modelHint")) : loadingField(t("model"), t("modelHint"));
     }
     const SEP = "\0";
-    const options = [];
-    let value2 = "";
-    if (selectedProvider) {
-      const group = groups.find((candidate) => candidate.id === selectedProvider);
-      const models = group?.models ?? [];
-      options.push(h("option", { key: "__default", value: "" }, t("followDefault")));
-      for (const model of models) {
-        options.push(h("option", { key: model.id, value: model.id }, model.name || model.id));
-      }
-      const known = models.some((model) => model.id === selectedModel);
-      if (selectedModel && !known) {
-        options.push(h("option", { key: "__stale", value: selectedModel }, `${selectedModel}\uFF08${t("notAvailable")}\uFF09`));
-      }
-      value2 = selectedModel;
-    } else {
-      options.push(h("option", { key: "__default", value: "" }, t("followDefault")));
-      for (const group of groups) {
-        const models = group.models ?? [];
-        if (models.length === 0) continue;
-        options.push(
-          h(
-            "optgroup",
-            { key: group.id, label: group.name || group.id },
-            ...models.map(
-              (model) => h("option", { key: `${group.id}:${model.id}`, value: `${group.id}${SEP}${model.id}` }, model.name || model.id)
-            )
+    const options = [h("option", { key: "__default", value: "" }, t("followDefault"))];
+    for (const group of groups) {
+      const models = group.models ?? [];
+      if (models.length === 0) continue;
+      options.push(
+        h(
+          "optgroup",
+          { key: group.id, label: group.name || group.id },
+          ...models.map(
+            (model) => h("option", { key: `${group.id}:${model.id}`, value: `${group.id}${SEP}${model.id}` }, model.name || model.id)
           )
+        )
+      );
+    }
+    let value2 = "";
+    if (selectedProvider && selectedModel) {
+      value2 = `${selectedProvider}${SEP}${selectedModel}`;
+      const known = groups.some(
+        (group) => group.id === selectedProvider && (group.models ?? []).some((model) => model.id === selectedModel)
+      );
+      if (!known) {
+        options.push(
+          h("option", { key: "__stale", value: value2 }, `${selectedProvider} / ${selectedModel}\uFF08${t("notAvailable")}\uFF09`)
         );
       }
-      if (selectedModel) {
-        const match = findModel("", selectedModel);
-        if (match) value2 = `${match.provider}${SEP}${selectedModel}`;
-        else options.push(h("option", { key: "__stale", value: "" }, `${selectedModel}\uFF08${t("notAvailable")}\uFF09`));
-      }
+    } else if (selectedModel) {
+      const match = findModel("", selectedModel);
+      if (match) value2 = `${match.provider}${SEP}${selectedModel}`;
+      else options.push(h("option", { key: "__stale", value: "" }, `${selectedModel}\uFF08${t("notAvailable")}\uFF09`));
+    } else if (selectedProvider && !groups.some((group) => group.id === selectedProvider)) {
+      options.push(h("option", { key: "__stale", value: "" }, `${selectedProvider} / \u2014\uFF08${t("notAvailable")}\uFF09`));
     }
     const onChange = (event) => {
       const raw = event.target.value;
-      if (selectedProvider) {
-        setDraft((currentDraft) => ({ ...currentDraft, "session.model": raw }));
-        setFailed(false);
-        return;
-      }
       if (raw === "") {
-        setDraft((currentDraft) => ({ ...currentDraft, "session.model": "", "session.provider": "" }));
+        setDraft((currentDraft) => ({ ...currentDraft, "session.provider": "", "session.model": "" }));
         setFailed(false);
         return;
       }
@@ -673,7 +629,7 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
     };
     return h(
       Field,
-      { label: t("model"), hint: selectedProvider ? t("modelHint") : t("modelHintGrouped") },
+      { label: t("model"), hint: t("modelHintGrouped") },
       h("select", { value: value2, disabled, onChange, style: inputStyle }, ...options)
     );
   };
@@ -822,7 +778,6 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved }) {
       Section,
       { title: t("session") },
       textField(["session", "workspace"], t("workspace"), t("workspaceHint"), { placeholder: "/home/me/Projects/foo" }),
-      providerField(),
       modelField(),
       effortField(),
       presetField(),

@@ -243,7 +243,7 @@ test('the settings section renders real selectors for model, effort and preset',
   assert.doesNotMatch(html, /name="session\.provider"/);
 });
 
-test('a model whose provider is chosen still shows its own picker', async () => {
+test('provider and model are one selector, showing the stored route as selected', async () => {
   const plugin = await loadClientPlugin();
   const values = defaultValues();
   values.session.provider = 'backup';
@@ -259,7 +259,7 @@ test('a model whose provider is chosen still shows its own picker', async () => 
 
   const html = renderToStaticMarkup(
     createElement(section.component, {
-      t: makeTranslate(plugin),
+      t: (key) => key,
       configForm: inject.configForm,
       catalogStore: inject.catalogStore,
       peekConfig: inject.peekConfig,
@@ -268,9 +268,14 @@ test('a model whose provider is chosen still shows its own picker', async () => 
       mutate: inject.mutate,
     }),
   );
-  assert.match(html, /Fallback/);
-  // The other provider's models are not offered once a provider is pinned.
-  assert.doesNotMatch(html, /Primary/);
+
+  // Both groups are listed in one control, and the stored pair is the selection.
+  assert.match(html, /Model pool/);
+  assert.match(html, /Backup/);
+  assert.match(html, /value="[^"]*fallback" selected/);
+  // Exactly one model control: no separate provider dropdown remains.
+  assert.equal((html.match(/>model<\/div>/g) ?? []).length, 1);
+  assert.doesNotMatch(html, />provider<\/div>/);
 });
 
 test('without a catalog remote the fields degrade to text inputs', async () => {
