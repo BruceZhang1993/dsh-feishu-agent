@@ -477,24 +477,24 @@ function createStore(initial) {
  * @param {{ remote?: object }} ctx - client context.
  * @returns {{ store: object, load: () => Promise<void>, snapshot: () => object }} catalog controller.
  */
-function createCatalog(ctx) {
+function createCatalog() {
   const store = createStore({ status: 'idle', models: null, presets: null, error: null });
+  // The Remote namespaces are their own Cordis services: `remote` is only the
+  // container, and reading `ctx.remote.session` without injecting
+  // `remote.session` throws. Each face is therefore attached from its own
+  // `ctx.inject` callback, and either may legitimately never arrive.
+  const faces = { models: null, presets: null };
   let inflight = null;
 
   /**
-   * Call one optional Remote method.
-   *
-   * The namespace may be absent from this deployment's Client assembly, which
-   * surfaces as a thrown proxy access rather than a missing property, so the
-   * whole resolution stays inside the try.
-   *
-   * @param {(context: object) => object | undefined} pick - namespace selector.
+   * Call one Remote method on an attached face.
+   * @param {'models'|'presets'} kind - which face to use.
    * @param {string} method - method name on that namespace.
    * @returns {Promise<{ ok: boolean, value?: unknown, reason?: string }>} the outcome.
    */
-  const call = async (pick, method) => {
+  const call = async (kind, method) => {
     try {
-      const target = pick(ctx);
+      const target = faces[kind];
       const fn = target?.[method];
       if (typeof fn !== 'function') return { ok: false, reason: `${method} unavailable` };
       const response = await fn.call(target);
@@ -510,13 +510,11 @@ function createCatalog(ctx) {
   const load = () => {
     if (inflight) return inflight;
     // A degraded load still counts as done: retrying on every render would
-    // hammer the Remote. The page reload path re-mounts and loads again.
+    // hammer the Remote. Attaching a face resets the status, and the page
+    // reload path re-mounts and loads again.
     if (store.getSnapshot().status === 'ready') return Promise.resolve();
     store.set({ ...store.getSnapshot(), status: 'loading', error: null });
-    inflight = Promise.all([
-      call((context) => context.remote?.session, 'modelCatalog'),
-      call((context) => context.remote?.agentPresets, 'list'),
-    ])
+    inflight = Promise.all([call('models', 'modelCatalog'), call('presets', 'list')])
       .then(([models, presets]) => {
         const failures = [models, presets].filter((entry) => !entry.ok).map((entry) => entry.reason);
         store.set({
@@ -532,7 +530,24 @@ function createCatalog(ctx) {
     return inflight;
   };
 
-  return { store, load };
+  /**
+   * Attach one Remote namespace once its injection resolves, and refresh the
+   * catalog: the page mounts before the injection callbacks run.
+   * @param {'models'|'presets'} kind - which face.
+   * @param {object|null} face - the namespace, or null when it withdraws.
+   * @returns {void}
+   */
+  const attach = (kind, face) => {
+    if (faces[kind] === face) return;
+    faces[kind] = face;
+    const current = store.getSnapshot();
+    if (current.status === 'ready') store.set({ ...current, status: 'idle', error: null });
+    // Defer the refresh: both namespaces attach in the same tick, and a load
+    // started by the first attachment would capture the second one as absent.
+    if (face) queueMicrotask(() => void load());
+  };
+
+  return { store, load, attach };
 }
 
 /**
@@ -1296,14 +1311,26 @@ function SettingsSectionPage(props) {
 }
 
 export default {
-  inject: ['slots', 'configForms', 'locale', 'remote'],
+  inject: ['slots', 'configForms', 'locale'],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'feishu-agent: settings dictionaries');
 
     const form = ctx.configForms.get(ENTRY_ID);
-    const catalog = createCatalog(ctx);
+    const catalog = createCatalog();
     pluginSources.form = form;
     pluginSources.catalog = catalog;
+
+    // `remote` is only the container; each generated namespace is its own
+    // injected service, and reading one without injecting it throws. Attach
+    // them independently so a deployment missing one still offers the other.
+    ctx.inject(['remote.session'], (remoteCtx) => {
+      catalog.attach('models', remoteCtx.remote.session);
+      return () => catalog.attach('models', null);
+    });
+    ctx.inject(['remote.agentPresets'], (remoteCtx) => {
+      catalog.attach('presets', remoteCtx.remote.agentPresets);
+      return () => catalog.attach('presets', null);
+    });
     // The row's own configuration page in Plugins, for anyone already there.
     ctx.effect(
       () =>

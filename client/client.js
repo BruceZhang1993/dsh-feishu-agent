@@ -393,12 +393,13 @@ function createStore(initial) {
     }
   };
 }
-function createCatalog(ctx) {
+function createCatalog() {
   const store = createStore({ status: "idle", models: null, presets: null, error: null });
+  const faces = { models: null, presets: null };
   let inflight = null;
-  const call = async (pick, method) => {
+  const call = async (kind, method) => {
     try {
-      const target = pick(ctx);
+      const target = faces[kind];
       const fn = target?.[method];
       if (typeof fn !== "function") return { ok: false, reason: `${method} unavailable` };
       const response = await fn.call(target);
@@ -414,10 +415,7 @@ function createCatalog(ctx) {
     if (inflight) return inflight;
     if (store.getSnapshot().status === "ready") return Promise.resolve();
     store.set({ ...store.getSnapshot(), status: "loading", error: null });
-    inflight = Promise.all([
-      call((context) => context.remote?.session, "modelCatalog"),
-      call((context) => context.remote?.agentPresets, "list")
-    ]).then(([models, presets]) => {
+    inflight = Promise.all([call("models", "modelCatalog"), call("presets", "list")]).then(([models, presets]) => {
       const failures = [models, presets].filter((entry) => !entry.ok).map((entry) => entry.reason);
       store.set({
         status: "ready",
@@ -430,7 +428,14 @@ function createCatalog(ctx) {
     });
     return inflight;
   };
-  return { store, load };
+  const attach = (kind, face) => {
+    if (faces[kind] === face) return;
+    faces[kind] = face;
+    const current = store.getSnapshot();
+    if (current.status === "ready") store.set({ ...current, status: "idle", error: null });
+    if (face) queueMicrotask(() => void load());
+  };
+  return { store, load, attach };
 }
 var PageBoundary = class extends import_react.default.Component {
   constructor(props) {
@@ -1013,13 +1018,21 @@ function SettingsSectionPage(props) {
   }));
 }
 var index_default = {
-  inject: ["slots", "configForms", "locale", "remote"],
+  inject: ["slots", "configForms", "locale"],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), "feishu-agent: settings dictionaries");
     const form = ctx.configForms.get(ENTRY_ID);
-    const catalog = createCatalog(ctx);
+    const catalog = createCatalog();
     pluginSources.form = form;
     pluginSources.catalog = catalog;
+    ctx.inject(["remote.session"], (remoteCtx) => {
+      catalog.attach("models", remoteCtx.remote.session);
+      return () => catalog.attach("models", null);
+    });
+    ctx.inject(["remote.agentPresets"], (remoteCtx) => {
+      catalog.attach("presets", remoteCtx.remote.agentPresets);
+      return () => catalog.attach("presets", null);
+    });
     ctx.effect(
       () => ctx.configForms.whileServed(
         [ENTRY_ID],
