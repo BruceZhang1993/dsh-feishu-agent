@@ -361,7 +361,13 @@ const EMPTY_STORE = { getSnapshot: () => null, subscribe: () => () => {} };
  */
 function useStoreSnapshot(store) {
   const source = store ?? EMPTY_STORE;
-  return React.useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
+  // Bind through closures: a form's `subscribe` is a prototype method that
+  // reads `this`, so handing React the bare reference would detach it. The
+  // callbacks are keyed on the source, so subscription identity stays stable
+  // for as long as the store does.
+  const subscribe = React.useCallback((listener) => source.subscribe(listener), [source]);
+  const getSnapshot = React.useCallback(() => source.getSnapshot(), [source]);
+  return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 /**

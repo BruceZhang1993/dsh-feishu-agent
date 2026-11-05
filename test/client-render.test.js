@@ -297,6 +297,44 @@ test('without a catalog remote the fields degrade to text inputs', async () => {
   assert.doesNotMatch(html, /Model pool/);
 });
 
+test('a store whose subscribe is a prototype method using this still works', async () => {
+  const plugin = await loadClientPlugin();
+  const form = snapshotStore(formSnapshot(defaultValues()));
+  const catalog = snapshotStore({ status: 'ready', models: null, presets: null, error: null });
+  const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
+  plugin.apply(ctx);
+  const section = registrations.find((entry) => entry.options.name === 'settings.section');
+  const inject = section.options.inject();
+  await inject.loadCatalog();
+
+  // A class-based form: subscribe/getSnapshot live on the prototype and read
+  // `this`, which a bare method reference would lose.
+  class PrototypeForm {
+    constructor(inner) {
+      this.inner = inner;
+    }
+    getSnapshot() {
+      return this.inner.getSnapshot();
+    }
+    subscribe(listener) {
+      return this.inner.subscribe(listener);
+    }
+  }
+  const html = renderToStaticMarkup(
+    createElement(section.component, {
+      t: (key) => key,
+      configForm: new PrototypeForm(inject.configForm),
+      catalogStore: inject.catalogStore,
+      peekConfig: inject.peekConfig,
+      peekCatalog: inject.peekCatalog,
+      loadCatalog: inject.loadCatalog,
+      mutate: inject.mutate,
+    }),
+  );
+  assert.match(html, /appId/);
+  assert.match(html, /Model pool/);
+});
+
 test('the page renders from a one-shot read when the seat delivers no store', async () => {
   const plugin = await loadClientPlugin();
   const form = snapshotStore(formSnapshot(defaultValues()));

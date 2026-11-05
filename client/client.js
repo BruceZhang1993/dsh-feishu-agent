@@ -331,7 +331,9 @@ var EMPTY_STORE = { getSnapshot: () => null, subscribe: () => () => {
 } };
 function useStoreSnapshot(store) {
   const source = store ?? EMPTY_STORE;
-  return import_react.default.useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
+  const subscribe = import_react.default.useCallback((listener) => source.subscribe(listener), [source]);
+  const getSnapshot = import_react.default.useCallback(() => source.getSnapshot(), [source]);
+  return import_react.default.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 function usePageSources(props) {
   const configStore = props.configForm ?? null;
