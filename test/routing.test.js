@@ -42,6 +42,16 @@ function routingConfig() {
 }
 
 /**
+ * A session config whose `context` group mirrors the real nested schema.
+ * @returns {object} fake config section.
+ */
+function sessionConfig() {
+  const session = routingConfig();
+  session.context = fakeConfig({ enabled: true, guidance: '' });
+  return session;
+}
+
+/**
  * Build a manager over a temporary registry and a fake Feishu client.
  * @param {{ chatMode?: string }} [options] - the chat mode the client reports.
  * @returns {Promise<{ manager: object, registry: object, warnings: string[], cleanup: () => Promise<void> }>}
@@ -54,7 +64,7 @@ async function makeHarness({ chatMode = 'topic' } = {}) {
   const manager = new ConversationManager({
     ctx: { get: () => undefined, on: () => () => {}, agents: {} },
     config: {
-      session: routingConfig(),
+      session: sessionConfig(),
       card: routingConfig(),
       attachments: fakeConfig({ enabled: false, directory: '.inbox', maxBytes: 1024 }),
     },
@@ -92,7 +102,7 @@ test('a session is attached to the workspace that owns its directory', async () 
       agents: {},
     },
     config: {
-      session: routingConfig(),
+      session: sessionConfig(),
       card: routingConfig(),
       attachments: fakeConfig({ enabled: false, directory: '.inbox', maxBytes: 1024 }),
     },
@@ -131,7 +141,9 @@ test('stored conversations are attached on startup', async () => {
       agents: {},
     },
     config: {
-      session: fakeConfig({ ...routingConfig(), workspace: '/w/demo', maxSessions: 20, idleTimeoutMin: 0 }),
+      session: Object.assign(fakeConfig({ workspace: '/w/demo', maxSessions: 20, idleTimeoutMin: 0 }), {
+        context: fakeConfig({ enabled: true, guidance: '' }),
+      }),
       card: routingConfig(),
       attachments: fakeConfig({ enabled: false, directory: '.inbox', maxBytes: 1024 }),
     },
@@ -307,6 +319,52 @@ test('disposing the bridge stops agents but keeps every conversation mapping', a
     // No live entry: disposal must not delete the binding on that basis either.
     await manager.disposeAll();
     assert.equal(registry.get('p2p:ou_a').sessionId, 'session-a');
+  } finally {
+    await cleanup();
+  }
+});
+
+
+test('conversation facts go to prompt context, not into the transcript', async () => {
+  const { manager, registry, cleanup } = await makeHarness();
+  try {
+    const registered = [];
+    const entry = { contextSlot: { text: '' } };
+    manager.registerContext(
+      {
+        get: (name) =>
+          name === 'systemPrompt'
+            ? {
+                context: (contribution) => {
+                  registered.push(contribution);
+                  return () => {};
+                },
+                getContextOrder: () => 210,
+              }
+            : undefined,
+        effect: (fn) => fn(),
+      },
+      entry.contextSlot,
+    );
+
+    assert.equal(registered.length, 1);
+    assert.equal(registered[0].name, 'feishu-conversation');
+    assert.equal(registered[0].text(), '', 'nothing is contributed before a turn');
+
+    registry.set({ key: 'p2p:ou_a', sessionId: 'session-a', chatId: 'oc_1' });
+    manager.chatInfoCache.set('oc_1', { mode: 'p2p', name: '' });
+    manager.primeConversationContext(
+      {},
+      { chatType: 'p2p', chatId: 'oc_1', senderOpenId: 'ou_a' },
+      { sessionId: 'session-a' },
+      entry,
+    );
+
+    const text = registered[0].text();
+    assert.match(text, /<feishu-conversation>/);
+    assert.match(text, /会话类型：私聊/);
+    // The transcript is untouched: nothing was injected as a message.
+    assert.equal(manager.live.size, 0);
   } finally {
     await cleanup();
   }
