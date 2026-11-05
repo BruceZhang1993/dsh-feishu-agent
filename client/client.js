@@ -1027,14 +1027,6 @@ function SessionRowLeading(props) {
   if (typeof title !== "string" || !title.startsWith(TITLE_MARKER)) return null;
   return h(FeishuGlyph);
 }
-function SessionRowTrailing(props) {
-  const sessionId = props.sessionId;
-  const title = props.useSessions(
-    (list) => list?.byId?.[sessionId]?.title ?? list?.byId?.[sessionId]?.displayTitle ?? null
-  );
-  if (typeof title !== "string" || !title.startsWith(TITLE_MARKER)) return null;
-  return h("span", { title: TITLE_MARKER, style: { display: "inline-flex" } }, h(FeishuGlyph));
-}
 var index_default = {
   // `remote` and its two namespaces are separate Cordis services: the container
   // alone cannot read a namespace, and a runtime ctx.inject never resolves one.
@@ -1084,16 +1076,6 @@ var index_default = {
         )
       ),
       "feishu-agent: session row leading mark"
-    );
-    ctx.effect(
-      () => ctx.slots.inject(
-        "sidebar.session.row.trailing",
-        () => ctx.slots.register(
-          { name: "sidebar.session.row.trailing", id: "feishu-agent-source", order: 10, locale: NS },
-          SessionRowTrailing
-        )
-      ),
-      "feishu-agent: session row trailing mark"
     );
     ctx.effect(
       () => ctx.configForms.whileServed(

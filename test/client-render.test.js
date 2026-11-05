@@ -199,7 +199,7 @@ test('the settings section renders real selectors for model, effort and preset',
   const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
 
   plugin.apply(ctx);
-  assert.equal(registrations.length, 4, 'two config seats plus two row decorations');
+  assert.equal(registrations.length, 3, 'two config seats plus the row leading mark');
 
   const section = registrations.find((entry) => entry.options.name === 'settings.section');
   assert.ok(section, 'settings.section is registered');
@@ -349,7 +349,8 @@ test('a Session row is decorated only when its title carries the Feishu marker',
   const leading = registrations.find((entry) => entry.options.name === 'sidebar.session.row.leading');
   const trailing = registrations.find((entry) => entry.options.name === 'sidebar.session.row.trailing');
   assert.ok(leading, 'the leading seat is registered');
-  assert.ok(trailing, 'the trailing seat is registered');
+  // Exactly one source mark per row: the leading cell only.
+  assert.equal(trailing, undefined, 'no second mark in the trailing cell');
 
   const rows = {
     'session-feishu': { title: '飞书 · 工单排查' },

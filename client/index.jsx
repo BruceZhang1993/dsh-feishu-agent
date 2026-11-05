@@ -1312,21 +1312,6 @@ function SessionRowLeading(props) {
   return h(FeishuGlyph);
 }
 
-/**
- * Icon that identifies the Session's source in the row's trailing cell.
- *
- * @param {object} props - row props plus the list selector hook.
- * @returns {object|null} React element.
- */
-function SessionRowTrailing(props) {
-  const sessionId = props.sessionId;
-  const title = props.useSessions(
-    (list) => list?.byId?.[sessionId]?.title ?? list?.byId?.[sessionId]?.displayTitle ?? null,
-  );
-  if (typeof title !== 'string' || !title.startsWith(TITLE_MARKER)) return null;
-  return h('span', { title: TITLE_MARKER, style: { display: 'inline-flex' } }, h(FeishuGlyph));
-}
-
 export default {
   // `remote` and its two namespaces are separate Cordis services: the container
   // alone cannot read a namespace, and a runtime ctx.inject never resolves one.
@@ -1388,16 +1373,6 @@ export default {
       'feishu-agent: session row leading mark',
     );
 
-    ctx.effect(
-      () =>
-        ctx.slots.inject('sidebar.session.row.trailing', () =>
-          ctx.slots.register(
-            { name: 'sidebar.session.row.trailing', id: 'feishu-agent-source', order: 10, locale: NS },
-            SessionRowTrailing,
-          ),
-        ),
-      'feishu-agent: session row trailing mark',
-    );
 
     // A first-class Settings section, so the configuration is reachable from the
     // settings navigation instead of only from the plugin's own row.
