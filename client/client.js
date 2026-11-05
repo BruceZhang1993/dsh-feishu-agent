@@ -933,8 +933,10 @@ function PluginRowConfigPage(props) {
 }
 function SettingsSectionPage(props) {
   const t = typeof props.t === "function" ? props.t : (key) => key;
-  const state = props.useConfig((snapshot) => snapshot);
-  const catalog = props.useCatalog((snapshot) => snapshot);
+  const useConfig = typeof props.useConfig === "function" ? props.useConfig : () => null;
+  const useCatalog = typeof props.useCatalog === "function" ? props.useCatalog : () => null;
+  const state = useConfig((snapshot) => snapshot);
+  const catalog = useCatalog((snapshot) => snapshot);
   return h(PageBoundary, null, h(FeishuAgentBody, {
     state,
     mutate: props.mutate,

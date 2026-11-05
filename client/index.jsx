@@ -1159,8 +1159,13 @@ function PluginRowConfigPage(props) {
  */
 function SettingsSectionPage(props) {
   const t = typeof props.t === 'function' ? props.t : (key) => key;
-  const state = props.useConfig((snapshot) => snapshot);
-  const catalog = props.useCatalog((snapshot) => snapshot);
+  // The hooks compartment is synthesized from the entry's `inject.hooks`; guard
+  // the lookup so a registration that failed to carry one leaves the page
+  // readable instead of throwing on first render.
+  const useConfig = typeof props.useConfig === 'function' ? props.useConfig : () => null;
+  const useCatalog = typeof props.useCatalog === 'function' ? props.useCatalog : () => null;
+  const state = useConfig((snapshot) => snapshot);
+  const catalog = useCatalog((snapshot) => snapshot);
   return h(PageBoundary, null, h(FeishuAgentBody, {
     state,
     mutate: props.mutate,
