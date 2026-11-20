@@ -1,3 +1,18 @@
 node_modules/
 *.log
 .DS_Store
+
+# Local scratch space: session dumps and ad-hoc debug scripts
+tmp/
+*.jsonl
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+*.local
+
+# Editors and tooling
+.vscode/
+.idea/
+coverage/

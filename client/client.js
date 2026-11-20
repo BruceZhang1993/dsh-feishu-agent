@@ -64,13 +64,722 @@ function buildSaveOps(draft, secretInput = "") {
   return ops;
 }
 
+// client/status-api.js
+var API_PATH = "api/feishu-agent";
+var DEFAULT_TIMEOUT_MS = 15e3;
+var ApiRequestError = class extends Error {
+  /**
+   * @param {string} message - human-readable reason.
+   * @param {{ code?: string, status?: number|null, details?: unknown }} [options] - failure metadata.
+   */
+  constructor(message, { code = "request-failed", status = null, details = null } = {}) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.code = code;
+    this.status = status;
+    this.details = details;
+  }
+};
+function apiBase() {
+  try {
+    if (typeof document === "undefined" || document === null) return "/api/feishu-agent";
+    const base = document.baseURI;
+    if (typeof base !== "string" || base === "") return "/api/feishu-agent";
+    const resolved = new URL(API_PATH, base).pathname;
+    return resolved.endsWith("/") ? resolved.slice(0, -1) : resolved;
+  } catch {
+    return "/api/feishu-agent";
+  }
+}
+function normalizePath(path) {
+  const value = String(path ?? "");
+  if (value === "") return "";
+  return value.startsWith("/") ? value : `/${value}`;
+}
+function failureFromPayload(payload, status, bodyText) {
+  const failure = payload !== null && typeof payload === "object" ? payload.error : null;
+  if (typeof failure === "string" && failure !== "") {
+    return new ApiRequestError(failure, { code: `http-${status}`, status, details: null });
+  }
+  const code = failure !== null && typeof failure === "object" && typeof failure.code === "string" && failure.code !== "" ? failure.code : `http-${status}`;
+  const reported = failure !== null && typeof failure === "object" && typeof failure.message === "string" ? failure.message : "";
+  const fallback = bodyText.trim() !== "" && payload === null ? `HTTP ${status}: ${bodyText.trim().slice(0, 200)}` : `HTTP ${status}`;
+  const details = failure !== null && typeof failure === "object" ? failure.details ?? null : null;
+  return new ApiRequestError(reported !== "" ? reported : fallback, { code, status, details });
+}
+async function requestApi(path, options = {}) {
+  const method = typeof options.method === "string" && options.method !== "" ? options.method : "GET";
+  const timeoutMs = typeof options.timeoutMs === "number" && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS;
+  const fetchImpl = options.fetchImpl ?? (typeof globalThis.fetch === "function" ? globalThis.fetch : null);
+  if (typeof fetchImpl !== "function") {
+    throw new ApiRequestError("No fetch implementation is available for the Settings API.", {
+      code: "fetch-unavailable",
+      status: null
+    });
+  }
+  const url = `${apiBase()}${normalizePath(path)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(url, {
+      method,
+      credentials: "same-origin",
+      redirect: "error",
+      headers: { accept: "application/json" },
+      signal: controller.signal
+    });
+    const bodyText = response !== null && typeof response === "object" && typeof response.text === "function" ? await response.text() : "";
+    let payload = null;
+    if (typeof bodyText === "string" && bodyText !== "") {
+      try {
+        payload = JSON.parse(bodyText);
+      } catch {
+        payload = null;
+      }
+    }
+    const status = response !== null && typeof response === "object" && typeof response.status === "number" ? response.status : 200;
+    const ok = response !== null && typeof response === "object" && typeof response.ok === "boolean" ? response.ok : status >= 200 && status < 300;
+    if (!ok) throw failureFromPayload(payload, status, typeof bodyText === "string" ? bodyText : "");
+    if (payload === null) {
+      if (typeof bodyText === "string" && bodyText.trim() === "") return null;
+      throw new ApiRequestError("The Settings API returned a non-JSON response.", {
+        code: "invalid-response",
+        status
+      });
+    }
+    if (typeof payload === "object" && payload !== null && payload.ok === false) {
+      throw failureFromPayload(payload, status, "");
+    }
+    if (typeof payload === "object" && payload !== null && "value" in payload) return payload.value;
+    return payload;
+  } catch (cause) {
+    if (cause instanceof ApiRequestError) throw cause;
+    if (controller.signal.aborted) {
+      throw new ApiRequestError(`The Settings API did not answer within ${timeoutMs} ms.`, {
+        code: "timeout",
+        status: null
+      });
+    }
+    throw new ApiRequestError(cause instanceof Error ? cause.message : String(cause), {
+      code: "network-error",
+      status: null
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function fetchStatus(options = {}) {
+  return requestApi("/status", { ...options, method: "GET" });
+}
+function checkPermissions(options = {}) {
+  return requestApi("/permissions/check", { timeoutMs: 3e4, ...options, method: "POST" });
+}
+function applyPermissions(options = {}) {
+  return requestApi("/permissions/apply", { timeoutMs: 3e4, ...options, method: "POST" });
+}
+function reconnectBridge(options = {}) {
+  return requestApi("/reconnect", { timeoutMs: 3e4, ...options, method: "POST" });
+}
+
+// lib/card/template.js
+var SECTIONS = ["activity", "ticket", "progress", "thinking", "tools", "result", "footer"];
+var PLACEHOLDERS = [
+  "title",
+  "status",
+  "statusIcon",
+  "subtitle",
+  "template",
+  "model",
+  "workspace",
+  "sessionShort",
+  "elapsed",
+  "footer",
+  "result",
+  "progress",
+  "ticket"
+];
+function defaultTemplate() {
+  return {
+    schema: "2.0",
+    config: {
+      update_multi: true,
+      streaming_mode: false,
+      // Fill the message column: a triage conclusion is a paragraph, and the
+      // default width wraps it into a tall narrow block.
+      width_mode: "fill",
+      summary: { content: "{{title}}" }
+    },
+    header: {
+      title: { tag: "plain_text", content: "{{title}}" },
+      subtitle: { tag: "plain_text", content: "{{subtitle}}" },
+      template: "{{template}}"
+    },
+    body: {
+      elements: [
+        { tag: "markdown", id: "activity", content: "" },
+        { tag: "markdown", id: "ticket", content: "" },
+        { tag: "collapsible_panel", id: "thinking", expanded: false, header: { title: { tag: "markdown", content: "\u{1F4AD} \u601D\u8003\u6458\u8981" } }, elements: [] },
+        { tag: "collapsible_panel", id: "tools", expanded: false, header: { title: { tag: "markdown", content: "\u{1F527} \u5DE5\u5177\u8C03\u7528" } }, elements: [] },
+        { tag: "markdown", id: "result", content: "" },
+        {
+          tag: "div",
+          id: "footer",
+          text: { tag: "plain_text", content: "", text_size: "notation", text_color: "grey" }
+        }
+      ]
+    }
+  };
+}
+
+// lib/card/guide.js
+var PLACEHOLDER_DOCS = [
+  {
+    name: "title",
+    summary: "\u6807\u9898\uFF1A\u72B6\u6001\u56FE\u6807 + \u72B6\u6001\u8BCD + \u6458\u8981\uFF08\u8FD0\u884C\u4E2D\u662F\u8BF7\u6C42\u9996\u884C\uFF0C\u7ED3\u675F\u540E\u662F\u7ED3\u8BBA\u6458\u8981\uFF09",
+    example: "\u2705 \u5DF2\u5B8C\u6210 \xB7 \u652F\u4ED8\u56DE\u8C03\u8D85\u65F6\u6392\u67E5"
+  },
+  {
+    name: "status",
+    summary: "\u72B6\u6001\u8BCD",
+    example: "\u5DF2\u5B8C\u6210"
+  },
+  {
+    name: "statusIcon",
+    summary: "\u72B6\u6001\u56FE\u6807",
+    example: "\u2705"
+  },
+  {
+    name: "subtitle",
+    summary: "\u526F\u6807\u9898\uFF1A\u8FD0\u884C\u4E2D\u662F\u4F1A\u8BDD\u77ED ID\uFF0C\u7ED3\u675F\u540E\u662F\u9644\u6CE8\uFF08\u5982\u505C\u6B62\u539F\u56E0\uFF09\uFF0C\u591A\u6570\u65F6\u5019\u4E3A\u7A7A",
+    example: "\u4F1A\u8BDD a1b2c3d4e5f6"
+  },
+  {
+    name: "template",
+    summary: '\u5F53\u524D\u72B6\u6001\u5BF9\u5E94\u7684\u6807\u9898\u989C\u8272\u540D\uFF0C\u76F4\u63A5\u7528 `"template": "{{template}}"` \u5373\u53EF\u968F\u72B6\u6001\u53D8\u8272',
+    example: "green"
+  },
+  {
+    name: "model",
+    summary: "\u672C\u8F6E\u4F7F\u7528\u7684\u6A21\u578B\u6807\u8BC6\uFF0C\u53EF\u80FD\u4E3A\u7A7A",
+    example: "deepseek-chat"
+  },
+  {
+    name: "workspace",
+    summary: "\u4F1A\u8BDD\u5DE5\u4F5C\u533A\u7684\u5B8C\u6574\u8DEF\u5F84",
+    example: "/home/me/Projects/foo"
+  },
+  {
+    name: "sessionShort",
+    summary: "DSH \u4F1A\u8BDD ID \u7684\u672B\u5C3E 12 \u4F4D",
+    example: "a1b2c3d4e5f6"
+  },
+  {
+    name: "elapsed",
+    summary: "\u672C\u8F6E\u5DF2\u8017\u65F6\uFF0C\u968F\u5361\u7247\u66F4\u65B0",
+    example: "1m 12s"
+  },
+  {
+    name: "footer",
+    summary: "\u7EAF\u6587\u672C\u9875\u811A\uFF1A\u8017\u65F6 \xB7 \u672C\u8F6E\u7D2F\u8BA1 token\uFF08\u2191\u8F93\u5165 \u2193\u8F93\u51FA\uFF09\xB7 \u7F13\u5B58\u547D\u4E2D\u7387 \xB7 \u6A21\u578B \xB7 \u5DE5\u4F5C\u533A\u7F29\u5199",
+    example: "\u8017\u65F6 12s \xB7 \u2191121k \u21931.3k tok \xB7 \u7F13\u5B58 96% \xB7 deepseek-chat \xB7 \u2026/Projects/foo"
+  },
+  {
+    name: "result",
+    summary: "\u7ED3\u8BBA\u533A markdown\uFF1A\u8FD0\u884C\u4E2D\u662F\u6D41\u5F0F\u6B63\u6587\uFF0C\u7ED3\u675F\u540E\u662F\u7ED3\u8BBA\u4E0E\u5904\u7406\u5EFA\u8BAE\uFF1B\u5360\u4F4D\u7B26\u5F62\u5F0F\u4E0D\u62C6\u5206\u4EE3\u7801\u5757",
+    example: "**\u7ED3\u8BBA**\n\u5DF2\u5B9A\u4F4D\u5230\u56DE\u8C03\u8D85\u65F6\u539F\u56E0\u2026"
+  },
+  {
+    name: "progress",
+    summary: "\u6B65\u9AA4\u5217\u8868 markdown\uFF0C\u6BCF\u884C\u4E00\u4E2A\u6B65\u9AA4",
+    example: "\u{1F4E8} \u6536\u5230\u8BF7\u6C42\n\u2705 \u8C03\u7528 bash \xB7 \u67E5\u770B\u65E5\u5FD7"
+  },
+  {
+    name: "ticket",
+    summary: "\u4ECE\u7528\u6237\u6D88\u606F\u91CC\u63D0\u53D6\u7684\u5DE5\u5355\u4FE1\u606F\uFF08\u5DE5\u5355\u53F7 / \u4F18\u5148\u7EA7 / \u6765\u6E90 / \u63D0\u95EE\u4EBA\uFF09",
+    example: "**\u5DE5\u5355** T20260101001 \xB7 **\u4F18\u5148\u7EA7** P1"
+  }
+];
+var SECTION_DOCS = [
+  {
+    name: "activity",
+    tag: "markdown",
+    summary: "\u8FD0\u884C\u4E2D\u72B6\u6001\u884C\uFF1A\u6B63\u5728\u601D\u8003 / \u6B63\u5728\u751F\u6210\u56DE\u590D / \u5F53\u524D\u5DE5\u5177\u8C03\u7528\u53CA\u5176\u63CF\u8FF0\uFF08\u4E0D\u5C55\u793A\u5177\u4F53\u547D\u4EE4\uFF09\uFF1B\u975E\u8FD0\u884C\u72B6\u6001\u81EA\u52A8\u79FB\u9664\u3002\u9ED8\u8BA4\u6A21\u677F\u628A\u5B83\u653E\u5728\u5361\u7247\u6700\u4E0A\u65B9"
+  },
+  {
+    name: "ticket",
+    tag: "markdown",
+    summary: "\u5DE5\u5355\u4FE1\u606F\u884C\uFF1B\u8BF7\u6C42\u91CC\u6CA1\u6709\u5DE5\u5355\u5B57\u6BB5\u65F6\u6574\u4E2A\u5143\u7D20\u88AB\u79FB\u9664"
+  },
+  {
+    name: "progress",
+    tag: "markdown",
+    summary: "\u6B65\u9AA4\u6D41\uFF1B\u6CA1\u6709\u6B65\u9AA4\u65F6\u79FB\u9664\u3002\u9ED8\u8BA4\u6A21\u677F\u4E0D\u542B\u8FD9\u4E00\u5757\uFF0C\u9700\u8981\u65F6\u81EA\u5DF1\u52A0"
+  },
+  {
+    name: "thinking",
+    tag: "collapsible_panel",
+    summary: "\u601D\u8003\u6458\u8981\u6298\u53E0\u9762\u677F\uFF1B\u53D7\u201C\u663E\u793A\u601D\u8003\u6458\u8981\u9762\u677F\u201D\u5F00\u5173\u4E0E\u5B57\u7B26\u4E0A\u9650\u63A7\u5236\uFF0C\u7A7A\u65F6\u79FB\u9664\u3002\u9ED8\u8BA4\u5C55\u5F00\u7531\u8BBE\u7F6E\u9875\u7684\u201C\u601D\u8003\u9762\u677F\u9ED8\u8BA4\u5C55\u5F00\u201D\u51B3\u5B9A\uFF0C\u6A21\u677F\u91CC\u7684 expanded \u4F1A\u88AB\u8986\u76D6\uFF1B\u6A21\u677F\u91CC\u7684 header.title \u7B49\u6837\u5F0F\u53EF\u4EE5\u8986\u76D6\u9ED8\u8BA4\u9762\u677F\u5916\u89C2"
+  },
+  {
+    name: "tools",
+    tag: "collapsible_panel",
+    summary: "\u5DE5\u5177\u8C03\u7528\u6298\u53E0\u9762\u677F\uFF1BPTC \u7684 run_code \u5B50\u8C03\u7528\u4F1A\u7F29\u8FDB\u5217\u51FA\uFF0C\u7A7A\u65F6\u79FB\u9664\u3002\u9ED8\u8BA4\u5C55\u5F00\u7531\u8BBE\u7F6E\u9875\u7684\u201C\u5DE5\u5177\u9762\u677F\u9ED8\u8BA4\u5C55\u5F00\u201D\u51B3\u5B9A\uFF0C\u6A21\u677F\u91CC\u7684 expanded \u4F1A\u88AB\u8986\u76D6"
+  },
+  {
+    name: "result",
+    tag: "markdown",
+    summary: "\u7ED3\u8BBA\u533A\uFF1A\u8FD0\u884C\u4E2D\u662F\u6D41\u5F0F\u6B63\u6587\uFF0C\u7ED3\u675F\u540E\u662F\u7ED3\u8BBA + \u5904\u7406\u5EFA\u8BAE\uFF0C\u7A7A\u65F6\u79FB\u9664\uFF1B\u56F4\u680F\u4EE3\u7801\u5757\u4F1A\u62C6\u6210\u9ED8\u8BA4\u6298\u53E0\u7684\u300C\u{1F4BB} \u8BED\u8A00 \xB7 N \u884C\u300D\u4EE3\u7801\u9762\u677F\uFF08\u8BBE\u7F6E\u91CC\u53EF\u5173\u6389\uFF09"
+  },
+  {
+    name: "footer",
+    tag: "div",
+    summary: "\u7070\u8272\u9875\u811A\uFF1A\u672C\u8F6E\u7D2F\u8BA1 token\uFF08\u2191\u8F93\u5165 \u2193\u8F93\u51FA\uFF09\u4E0E\u7F13\u5B58\u547D\u4E2D\u7387\uFF1B\u53D7\u201C\u663E\u793A\u8017\u65F6\u4E0E token \u9875\u811A\u201D\u5F00\u5173\u63A7\u5236\uFF0C\u5185\u5BB9\u548C\u5B57\u53F7\u989C\u8272\u7531\u63D2\u4EF6\u63A5\u7BA1\uFF0C\u7A7A\u65F6\u79FB\u9664"
+  }
+];
+function starterTemplateJson() {
+  return JSON.stringify(defaultTemplate(), null, 2);
+}
+function buildCardAgentPrompt(currentTemplate = "") {
+  const placeholders = PLACEHOLDER_DOCS.map((entry) => `  - \`{{${entry.name}}}\`\uFF1A${entry.summary}\u3002\u793A\u4F8B\uFF1A\`${escapeExample(entry.example)}\``).join("\n");
+  const sections = SECTION_DOCS.map((entry) => `  - \`"id": "${entry.name}"\`\uFF08\u653E\u5728 ${entry.tag} \u5143\u7D20\u4E0A\uFF09\uFF1A${entry.summary}`).join("\n");
+  const existing = String(currentTemplate ?? "").trim();
+  return [
+    "\u4F60\u662F\u4E00\u4F4D\u98DE\u4E66\u5361\u7247\u6A21\u677F\u8BBE\u8BA1\u52A9\u624B\u3002\u6211\u5728\u7ED9 DSH \u7684 dsh-feishu-agent \u63D2\u4EF6\u5199\u300C\u5361\u7247\u6A21\u677F\u300D\uFF1A\u5B83\u662F\u4E00\u4EFD\u98DE\u4E66\u5361\u7247 2.0 JSON\uFF0C\u63D2\u4EF6\u5728\u6BCF\u6B21\u5361\u7247\u66F4\u65B0\u65F6\u628A\u5360\u4F4D\u7B26\u548C\u533A\u5757\u6807\u8BB0\u66FF\u6362\u6210\u5B9E\u65F6\u5185\u5BB9\u3002\u8BF7\u5E2E\u6211\u4EA7\u51FA\u4E00\u4EFD\u53EF\u4EE5\u76F4\u63A5\u7C98\u8D34\u5230\u63D2\u4EF6\u8BBE\u7F6E\u91CC\u4F7F\u7528\u7684\u6A21\u677F JSON\u3002",
+    "",
+    "## \u6A21\u677F\u80FD\u7528\u7684\u4E24\u4E2A\u6269\u5C55\u70B9",
+    "1. \u5360\u4F4D\u7B26\uFF1A\u4EFB\u610F\u5B57\u7B26\u4E32\u91CC\u7684 `{{\u540D\u5B57}}` \u4F1A\u88AB\u66FF\u6362\uFF1B\u672A\u77E5\u5360\u4F4D\u7B26\u66FF\u6362\u4E3A\u7A7A\u5B57\u7B26\u4E32\u3002\u53EF\u7528\u5360\u4F4D\u7B26\uFF1A",
+    placeholders,
+    '2. \u533A\u5757\u6807\u8BB0\uFF1A`body.elements` \u91CC\u5E26 `"id": "<\u533A\u5757\u540D>"` \u7684\u5143\u7D20\u4F1A\u88AB\u6574\u6BB5\u66FF\u6362\uFF0C\u5185\u5BB9\u4E3A\u7A7A\u65F6\u6574\u4E2A\u5143\u7D20\u88AB\u79FB\u9664\u3002\u53EF\u7528\u533A\u5757\uFF1A',
+    sections,
+    "",
+    "\u5176\u4F59\u5143\u7D20\u548C\u5C5E\u6027\u539F\u6837\u900F\u4F20\uFF08markdown\u3001div\u3001hr\u3001collapsible_panel \u7B49\u90FD\u53EF\u4EE5\u7528\uFF09\u3002\u6A21\u677F\u91CC\u7684\u8F85\u52A9 `id` \u4F1A\u88AB\u63D2\u4EF6\u6620\u5C04\u6210\u5408\u6CD5\u7684 `element_id`\uFF0C\u4E0D\u4F1A\u539F\u6837\u53D1\u7ED9\u98DE\u4E66\u3002",
+    "",
+    "## \u786C\u7EA6\u675F\uFF08\u8FDD\u53CD\u4F1A\u62A5\u9519\u3001\u88AB\u98DE\u4E66\u62D2\u7EDD\uFF0C\u6216\u9000\u56DE\u9ED8\u8BA4\u6A21\u677F\uFF09",
+    '- \u5FC5\u987B\u662F\u5408\u6CD5 JSON\uFF1A\u6839\u662F\u5BF9\u8C61\uFF0C`"schema": "2.0"`\uFF0C`body.elements` \u662F\u6570\u7EC4\uFF1B\u4E0D\u8981\u5199\u6CE8\u91CA\u3001\u4E0D\u8981\u7559\u5C3E\u9017\u53F7\u3002',
+    "- \u5361\u7247 2.0 \u5BF9\u672A\u77E5\u5C5E\u6027\u62A5\u9519\uFF081.0 \u662F\u9759\u9ED8\u5FFD\u7565\uFF09\uFF1B`note` \u7EC4\u4EF6\u5728 2.0 \u5DF2\u79FB\u9664\uFF0C\u9875\u811A\u7528 `div` + `plain_text`\u3002",
+    "- \u5355\u5361 JSON \u2264 30KB\uFF1B\u5143\u7D20+\u7EC4\u4EF6 \u2264 200 \u4E2A\uFF1B\u5D4C\u5957 \u2264 5 \u5C42\uFF1B`element_id` \u4EE5\u5B57\u6BCD\u5F00\u5934\u4E14\u4E0D\u8D85\u8FC7 20 \u5B57\u7B26\u3002",
+    "- \u540C\u4E00\u4E2A\u533A\u5757\u6807\u8BB0\u53EA\u653E\u4E00\u6B21\uFF0C\u5426\u5219\u4F1A\u6E32\u67D3\u4E24\u4EFD\u3002",
+    "- `{{...}}` \u4F1A\u5728\u6574\u4E2A\u6A21\u677F\u7684\u6240\u6709\u5B57\u7B26\u4E32\u91CC\u66FF\u6362\uFF0C\u5305\u62EC `config.summary`\uFF0C\u522B\u7528\u5B83\u8868\u8FBE\u522B\u7684\u542B\u4E49\u3002",
+    '- \u9700\u8981\u72B6\u6001\u53D8\u8272\u5C31\u5199 `"template": "{{template}}"`\uFF1B\u5426\u5219\u53EF\u4EE5\u5199\u6B7B `blue` / `green` / `orange` / `red` / `grey`\u3002',
+    "",
+    "## \u4F60\u7684\u5DE5\u4F5C\u65B9\u5F0F",
+    "1. \u5148\u95EE\u6211 1~3 \u4E2A\u95EE\u9898\uFF0C\u786E\u8BA4\uFF1A\u8FD9\u5F20\u5361\u7ED9\u8C01\u770B\u3001\u6700\u60F3\u7A81\u51FA\u4EC0\u4E48\u3001\u54EA\u4E9B\u5185\u5BB9\u53EF\u4EE5\u6298\u53E0\u6216\u7701\u7565\u3001\u6709\u6CA1\u6709\u504F\u597D\u7684\u98CE\u683C\u3002",
+    "2. \u4EE5\u63D2\u4EF6\u5185\u7F6E\u7684 `ticket`\uFF08\u5B8C\u6574\u3001\u5E26\u4E24\u4E2A\u6298\u53E0\u9762\u677F\uFF09\u6216 `minimal`\uFF08\u53EA\u7559\u7ED3\u8BBA\u4E0E\u9875\u811A\uFF09\u4E3A\u57FA\u7840\u6539\uFF0C\u4E0D\u8981\u4ECE\u96F6\u53D1\u660E\u7EC4\u4EF6\u3002",
+    "3. \u7ED9\u51FA\u4E00\u4EFD\u5B8C\u6574\u6A21\u677F JSON\uFF08```json \u4EE3\u7801\u5757\uFF09\uFF0C\u518D\u7ED9 3~5 \u6761\u8BF4\u660E\uFF1A\u6539\u4E86\u4EC0\u4E48\u3001\u4EE5\u540E\u60F3\u8C03\u6574\u65F6\u6539\u54EA\u91CC\u3002",
+    "4. \u4FDD\u8BC1 JSON \u80FD\u76F4\u63A5\u7C98\u8D34\u4F7F\u7528\uFF1B\u4E0D\u8981\u8F93\u51FA JSON \u6CE8\u91CA\u3001\u7701\u7565\u53F7\u6216\u201C\u6B64\u5904\u7701\u7565\u201D\u3002",
+    "5. \u5982\u679C\u5F53\u524D\u5DE5\u4F5C\u533A\u91CC\u6709\u8FD9\u4E2A\u63D2\u4EF6\u7684\u4ED3\u5E93\uFF0C\u53EF\u4EE5\u53C2\u8003 `docs/card-template.md`\uFF0C\u5E76\u7528 `node tools/check-card-template.mjs <\u6A21\u677F\u6587\u4EF6>` \u81EA\u68C0\u3002",
+    "",
+    existing ? "## \u6211\u5F53\u524D\u7684\u6A21\u677F\uFF08\u8BF7\u5728\u6B64\u57FA\u7840\u4E0A\u6539\uFF0C\u4FDD\u7559\u6211\u9700\u8981\u7684\u90E8\u5206\uFF09" : "## \u6211\u5F53\u524D\u7684\u6A21\u677F",
+    existing ? "```json" : "\uFF08\u8FD8\u6CA1\u6709\uFF0C\u4ECE\u5185\u7F6E\u6A21\u677F\u5F00\u59CB\uFF09",
+    ...existing ? [existing, "```"] : [],
+    "",
+    "## \u6211\u7684\u9700\u6C42",
+    "\uFF08\u5728\u8FD9\u91CC\u8865\u5145\uFF1A\u5361\u7247\u7ED9\u8C01\u770B\u3001\u60F3\u8981\u4EC0\u4E48\u4FE1\u606F\u5BC6\u5EA6\u548C\u98CE\u683C\u3002\u6CA1\u6709\u8865\u5145\u7684\u8BDD\uFF0C\u5148\u95EE\u6211\u3002\uFF09"
+  ].join("\n");
+}
+function escapeExample(text) {
+  return String(text ?? "").replace(/\r?\n/g, " / ");
+}
+
+// lib/permissions.js
+var SCOPE_REQUIREMENTS = [
+  {
+    key: "message.send",
+    anyOf: ["im:message", "im:message:send_as_bot", "im:message:send"],
+    level: 1,
+    label: { zh: "\u6536\u53D1\u5355\u804A\u4E0E\u7FA4\u804A\u6D88\u606F", en: "Send and receive messages" },
+    purpose: { zh: "\u53D1\u9001\u8FDB\u5EA6\u5361\u7247\u4E0E\u6587\u672C\u56DE\u590D", en: "Send progress cards and text replies" }
+  },
+  {
+    key: "message.receive.p2p",
+    anyOf: ["im:message.p2p_msg:readonly", "im:message.p2p_msg"],
+    level: 1,
+    label: { zh: "\u63A5\u6536\u5355\u804A\u6D88\u606F", en: "Receive direct messages" },
+    purpose: { zh: "\u79C1\u804A\u6D88\u606F\u89E6\u53D1\u7684\u4F1A\u8BDD", en: "Start sessions from direct messages" }
+  },
+  {
+    key: "message.receive.groupAt",
+    anyOf: ["im:message.group_at_msg:readonly", "im:message.group_at_msg", "im:message.group_at_msg.include_bot:readonly"],
+    level: 1,
+    label: { zh: "\u63A5\u6536\u7FA4\u91CC @ \u673A\u5668\u4EBA\u7684\u6D88\u606F", en: "Receive group @-mentions" },
+    purpose: { zh: "\u7FA4\u804A @ \u89E6\u53D1\u7684\u4F1A\u8BDD", en: "Start sessions from group @-mentions" }
+  },
+  {
+    key: "message.receive.groupAll",
+    anyOf: ["im:message.group_msg", "im:message.group_msg.include_bot:read"],
+    level: 2,
+    label: { zh: "\u63A5\u6536\u7FA4\u804A\u5168\u90E8\u6D88\u606F", en: "Receive every group message" },
+    purpose: {
+      zh: '\u5173\u95ED"\u7FA4\u91CC\u53EA\u54CD\u5E94 @"\u540E\u624D\u9700\u8981\uFF1B\u4E0D\u6388\u6743\u65F6\u8BF7\u4FDD\u6301\u8BE5\u5F00\u5173\u6253\u5F00',
+      en: 'Only needed when "only react to @-mentions" is off'
+    },
+    feature: "groupAllMessages"
+  },
+  {
+    key: "chat.read",
+    anyOf: ["im:chat:readonly", "im:chat:read", "im:chat"],
+    level: 1,
+    label: { zh: "\u8BFB\u7FA4\u4FE1\u606F", en: "Read chat information" },
+    purpose: { zh: "\u5224\u65AD\u4F1A\u8BDD\u662F\u5426\u4E3A\u8BDD\u9898\u7FA4\uFF0C\u51B3\u5B9A\u56DE\u590D\u65B9\u5F0F", en: "Detect topic groups to route replies correctly" }
+  },
+  {
+    key: "card.write",
+    anyOf: ["cardkit:card:write"],
+    level: 1,
+    label: { zh: "\u521B\u5EFA\u4E0E\u66F4\u65B0\u5361\u7247\u5B9E\u4F53", en: "Create and update card entities" },
+    purpose: { zh: "\u5B9E\u65F6\u66F4\u65B0\u7684\u8FDB\u5EA6\u5361\u7247\u7684\u5173\u952E\u6743\u9650", en: "Live-updating progress cards" }
+  },
+  {
+    // The reaction API accepts either the broad message scope or its own
+    // write-only scope. Both spellings are listed because a tenant may carry
+    // only the narrow one, and reporting that as "missing" would be wrong.
+    //
+    // Optional on purpose: `im:message:send_as_bot` alone satisfies sending
+    // but not reactions, so a tenant that works today would suddenly be
+    // reported incomplete. Reactions are cosmetic and degrade to "no marks",
+    // which is exactly the shape the other optional capabilities use.
+    key: "message.reaction",
+    anyOf: ["im:message", "im:message.reactions:write_only"],
+    level: 1,
+    optional: true,
+    feature: "reactions",
+    label: { zh: "\u7ED9\u6D88\u606F\u6DFB\u52A0\u8868\u60C5\u56DE\u590D", en: "Add emoji reactions to messages" },
+    purpose: {
+      zh: "\u5728\u89E6\u53D1\u4EFB\u52A1\u7684\u90A3\u6761\u6D88\u606F\u4E0A\u6807\u8BC6\u6267\u884C\u4E2D / \u5B8C\u6210 / \u5931\u8D25\uFF1B\u672A\u6388\u6743\u65F6\u6CA1\u6709\u8868\u60C5\u56DE\u6267\uFF0C\u5176\u5B83\u529F\u80FD\u4E0D\u53D7\u5F71\u54CD",
+      en: "Mark the triggering message as running / done / failed; without it there are no marks and nothing else changes"
+    }
+  },
+  {
+    key: "resource.download",
+    anyOf: ["im:resource"],
+    level: 2,
+    label: { zh: "\u4E0B\u8F7D\u6D88\u606F\u4E2D\u7684\u56FE\u7247\u4E0E\u6587\u4EF6", en: "Download message attachments" },
+    purpose: {
+      zh: "\u4FDD\u5B58\u7528\u6237\u53D1\u6765\u7684\u9644\u4EF6\uFF1B\u672A\u6388\u6743\u65F6\u9644\u4EF6\u529F\u80FD\u964D\u7EA7",
+      en: "Save inbound attachments; without it attachment handling degrades"
+    },
+    optional: true,
+    feature: "attachments"
+  },
+  {
+    key: "message.quoted.private",
+    anyOf: ["im:message:readonly", "im:message"],
+    level: 1,
+    optional: true,
+    feature: "quotedContext",
+    label: { zh: "\u8BFB\u53D6\u5355\u804A\u91CC\u88AB\u5F15\u7528\u6D88\u606F\u7684\u5185\u5BB9", en: "Read quoted message content in direct messages" },
+    purpose: { zh: "\u628A\u88AB\u5F15\u7528\u6D88\u606F\u4F5C\u4E3A\u4E0A\u4E0B\u6587\u4EA4\u7ED9 Agent", en: "Pass the quoted message to the agent as context" }
+  },
+  // Feishu documents group-message reads for an app identity as a pair: the
+  // direct-message read scope above *and* `im:message.group_msg`. Both entries
+  // stay optional, so a tenant that never wanted quoted context can still be
+  // reported complete.
+  {
+    key: "message.quoted.group",
+    anyOf: ["im:message.group_msg"],
+    level: 2,
+    optional: true,
+    feature: "quotedContext",
+    label: { zh: "\u8BFB\u53D6\u7FA4\u804A\u91CC\u88AB\u5F15\u7528\u6D88\u606F\u7684\u5185\u5BB9", en: "Read quoted message content in groups" },
+    purpose: {
+      zh: "\u7FA4\u804A\u4E2D\u8BFB\u53D6\u88AB\u5F15\u7528\u6D88\u606F\u9700\u8981\u8BE5\u9879\uFF1B\u672A\u6388\u6743\u65F6\u88AB\u5F15\u7528\u5185\u5BB9\u964D\u7EA7\u4E3A\u4E0D\u53EF\u8BFB\u63D0\u793A",
+      en: "Needed to read quoted messages in groups; without it the quoted content degrades to an unavailable notice"
+    }
+  }
+];
+var FEATURE_GATES = {
+  /** Receiving every group message only matters when @-mentions are not required. */
+  groupAllMessages: (features) => {
+    const needed = features.requireMentionInGroup === false;
+    return { needed, required: needed };
+  },
+  attachments: (features, requirement) => ({
+    needed: features.attachmentsEnabled !== false,
+    required: requirement.optional !== true
+  }),
+  /** Quoted context is on unless explicitly switched off; both scopes stay optional. */
+  quotedContext: (features, requirement) => ({
+    needed: features.quotedContext !== false,
+    required: requirement.optional !== true
+  }),
+  /** Reaction marks are on unless switched off, and are never a hard requirement. */
+  reactions: (features, requirement) => ({
+    needed: features.reactions !== false,
+    required: requirement.optional !== true
+  })
+};
+function requirementsFor(features = {}) {
+  const resolved = [];
+  for (const requirement of SCOPE_REQUIREMENTS) {
+    let needed = true;
+    let required = requirement.optional !== true;
+    const gate = requirement.feature ? FEATURE_GATES[requirement.feature] : void 0;
+    if (gate) ({ needed, required } = gate(features, requirement));
+    if (needed) resolved.push({ ...requirement, needed, required });
+  }
+  return resolved;
+}
+function scopeConsoleUrl(consoleBase, scopeName) {
+  if (!consoleBase || !scopeName) return consoleBase || "";
+  const separator = consoleBase.includes("?") ? "&" : "?";
+  return `${consoleBase}${separator}q=${encodeURIComponent(scopeName)}&op_from=openapi`;
+}
+function maskAppId(appId) {
+  const value = String(appId ?? "");
+  if (value.length <= 10) return value;
+  return `${value.slice(0, 9)}\u2026${value.slice(-4)}`;
+}
+
+// lib/card/validate.js
+var ELEMENT_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,19}$/;
+var MARKDOWN_SECTIONS = ["activity", "ticket", "progress", "result"];
+var DEFAULT_LIMITS = Object.freeze({
+  maxBytes: 3e4,
+  warnBytes: 28e3,
+  maxElements: 200,
+  maxDepth: 5
+});
+function validateCardTemplate(input, options = {}) {
+  const limits = resolveLimits(options);
+  let template = input;
+  if (typeof input === "string") {
+    try {
+      template = JSON.parse(input);
+    } catch (error) {
+      return createReport([{ code: "json-syntax", message: String(error?.message ?? error) }], [], emptyStats());
+    }
+  }
+  if (!isPlainObject(template)) {
+    return createReport(
+      [{ code: "not-object", message: '\u6A21\u677F\u6839\u8282\u70B9\u5FC5\u987B\u662F JSON \u5BF9\u8C61\uFF08\u5F62\u5982 { "schema": "2.0", ... }\uFF09' }],
+      [],
+      emptyStats()
+    );
+  }
+  const errors = [];
+  const warnings = [];
+  const stats = emptyStats();
+  stats.bytes = serializedBytes(template);
+  if (template.schema !== "2.0") {
+    errors.push({
+      code: "schema",
+      message: template.schema === void 0 ? '\u7F3A\u5C11 schema\uFF1A\u5FC5\u987B\u663E\u5F0F\u5199\u6210 "2.0"\uFF08\u98DE\u4E66\u5361\u7247 2.0\uFF1B\u7701\u7565\u4E0D\u4F1A\u81EA\u52A8\u5347\u7EA7\uFF09' : `schema \u5FC5\u987B\u662F "2.0"\uFF08\u5F53\u524D\u662F ${describeValue(template.schema)}\uFF09\uFF1B1.0 \u6A21\u677F\u5728\u5361\u7247 2.0 \u4E0B\u4F1A\u88AB\u62D2\u7EDD`,
+      path: "schema"
+    });
+  }
+  const body = isPlainObject(template.body) ? template.body : null;
+  const elements = body && Array.isArray(body.elements) ? body.elements : null;
+  if (elements) {
+    walkElements(elements, 1, "body.elements", {
+      errors,
+      warnings,
+      stats,
+      seenElements: /* @__PURE__ */ new WeakSet(),
+      seenSections: /* @__PURE__ */ new Map(),
+      duplicateSections: /* @__PURE__ */ new Set()
+    });
+  } else {
+    errors.push({
+      code: "body-elements",
+      message: "body.elements \u5FC5\u987B\u662F\u6570\u7EC4\uFF1A\u5361\u7247\u6B63\u6587\u5143\u7D20\u90FD\u653E\u5728 body.elements \u91CC",
+      path: "body.elements"
+    });
+  }
+  collectPlaceholderIssues(template, { warnings, stats });
+  collectLimitIssues(stats, limits, { errors, warnings });
+  return createReport(errors, warnings, stats);
+}
+function walkElements(list, depth, path, state) {
+  list.forEach((element, index) => {
+    const elementPath = `${path}[${index}]`;
+    if (!isPlainObject(element)) {
+      state.errors.push({
+        code: "element-not-object",
+        message: `\u5143\u7D20\u5FC5\u987B\u662F\u5BF9\u8C61\uFF08\u5F53\u524D\u662F ${describeValue(element)}\uFF09`,
+        path: elementPath
+      });
+      return;
+    }
+    if (state.seenElements.has(element)) return;
+    state.seenElements.add(element);
+    state.stats.elementCount += 1;
+    if (depth > state.stats.maxDepth) state.stats.maxDepth = depth;
+    if (element.tag === "note") {
+      state.errors.push({
+        code: "note-removed",
+        message: 'note \u7EC4\u4EF6\u5728\u5361\u7247 2.0 \u4E2D\u5DF2\u79FB\u9664\uFF1B\u9875\u811A\u8BF7\u6539\u7528 div + plain_text\uFF08text_size: "notation"\uFF09',
+        path: `${elementPath}.tag`
+      });
+    }
+    checkElementId(element, elementPath, state.errors);
+    if (typeof element.id === "string" && SECTIONS.includes(element.id)) {
+      recordSection(element, elementPath, state);
+    }
+    for (const key of ["elements", "columns"]) {
+      const nested = element[key];
+      if (Array.isArray(nested)) walkElements(nested, depth + 1, `${elementPath}.${key}`, state);
+    }
+  });
+}
+function recordSection(element, elementPath, state) {
+  const name = element.id;
+  const seen = state.seenSections.get(name) ?? 0;
+  state.seenSections.set(name, seen + 1);
+  if (seen === 0) {
+    state.stats.sections.push(name);
+  } else {
+    if (!state.duplicateSections.has(name)) {
+      state.duplicateSections.add(name);
+      state.stats.duplicateSections.push(name);
+    }
+    state.warnings.push({
+      code: "duplicate-section",
+      message: `\u533A\u5757 "${name}" \u91CD\u590D\u51FA\u73B0\uFF1A\u63D2\u4EF6\u4F1A\u628A\u6BCF\u4E00\u5904\u90FD\u66FF\u6362\u6210\u8BE5\u533A\u5757\u5185\u5BB9\uFF0C\u5361\u7247\u4F1A\u91CD\u590D\u6E32\u67D3`,
+      path: `${elementPath}.id`
+    });
+  }
+  if (MARKDOWN_SECTIONS.includes(name) && element.tag !== "markdown") {
+    state.errors.push({
+      code: "section-tag",
+      message: `\u533A\u5757 "${name}" \u6240\u5728\u5143\u7D20\u7684 tag \u5FC5\u987B\u662F "markdown"\uFF08\u5F53\u524D\u662F ${describeValue(element.tag)}\uFF09\uFF1A\u63D2\u4EF6\u4F1A\u8986\u76D6\u8BE5\u5143\u7D20\u7684 content\uFF0C\u975E markdown \u5143\u7D20\u4F1A\u88AB\u98DE\u4E66\u62D2\u7EDD`,
+      path: `${elementPath}.id`
+    });
+  }
+}
+function checkElementId(element, elementPath, errors) {
+  if (!Object.prototype.hasOwnProperty.call(element, "element_id")) return;
+  const value = element.element_id;
+  if (typeof value === "string" && ELEMENT_ID_PATTERN.test(value)) return;
+  errors.push({
+    code: "element-id",
+    message: `element_id ${describeValue(value)} \u4E0D\u5408\u6CD5\uFF1A\u5FC5\u987B\u4EE5\u5B57\u6BCD\u5F00\u5934\uFF0C\u53EA\u80FD\u5305\u542B\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u4E0B\u5212\u7EBF\uFF0C\u4E14\u4E0D\u8D85\u8FC7 20 \u4E2A\u5B57\u7B26`,
+    path: `${elementPath}.element_id`
+  });
+}
+function collectPlaceholderIssues(template, state) {
+  const seen = /* @__PURE__ */ new Set();
+  visitStrings(template, "", /* @__PURE__ */ new WeakSet(), (value, path) => {
+    for (const match of value.matchAll(/\{\{(\w+)\}\}/g)) {
+      const name = match[1];
+      const known = PLACEHOLDERS.includes(name);
+      if (!seen.has(name)) {
+        seen.add(name);
+        state.stats.placeholders.push(name);
+        if (!known) state.stats.unknownPlaceholders.push(name);
+      }
+      if (!known) {
+        state.warnings.push({
+          code: "unknown-placeholder",
+          message: `\u672A\u77E5\u5360\u4F4D\u7B26 {{${name}}} \u5728\u6E32\u67D3\u65F6\u4F1A\u88AB\u66FF\u6362\u4E3A\u7A7A\u5B57\u7B26\u4E32\uFF1B\u53EF\u7528\u5360\u4F4D\u7B26\uFF1A${PLACEHOLDERS.join("\u3001")}`,
+          path
+        });
+      }
+    }
+  });
+}
+function visitStrings(value, path, seen, visit) {
+  if (typeof value === "string") {
+    visit(value, path);
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return;
+    seen.add(value);
+    value.forEach((item, index) => visitStrings(item, `${path}[${index}]`, seen, visit));
+    return;
+  }
+  if (isPlainObject(value)) {
+    if (seen.has(value)) return;
+    seen.add(value);
+    for (const [key, inner] of Object.entries(value)) {
+      visitStrings(inner, joinPath(path, key), seen, visit);
+    }
+  }
+}
+function collectLimitIssues(stats, limits, state) {
+  if (stats.bytes > limits.warnBytes) {
+    state.warnings.push({
+      code: "size-close",
+      message: `\u6A21\u677F\u5E8F\u5217\u5316\u540E ${stats.bytes} \u5B57\u8282\uFF0C\u8D85\u8FC7 ${limits.warnBytes} \u5B57\u8282\u7684\u544A\u8B66\u7EBF\uFF1B\u63D2\u4EF6\u6E32\u67D3\u540E\u4F1A\u88C1\u526A\u5185\u5BB9\uFF0C\u5EFA\u8BAE\u7CBE\u7B80`
+    });
+  }
+  if (stats.elementCount > limits.maxElements) {
+    state.warnings.push({
+      code: "element-count",
+      message: `\u5143\u7D20/\u7EC4\u4EF6\u5171 ${stats.elementCount} \u4E2A\uFF0C\u8D85\u8FC7 ${limits.maxElements} \u4E2A\u7684\u4E0A\u9650\uFF0C\u98DE\u4E66\u53EF\u80FD\u62D2\u7EDD\u6E32\u67D3`
+    });
+  }
+  if (stats.maxDepth > limits.maxDepth) {
+    state.warnings.push({
+      code: "depth",
+      message: `\u5143\u7D20\u5D4C\u5957 ${stats.maxDepth} \u5C42\uFF0C\u8D85\u8FC7 ${limits.maxDepth} \u5C42\u4E0A\u9650`
+    });
+  }
+  if (stats.bytes > limits.maxBytes) {
+    state.errors.push({
+      code: "too-large",
+      message: `\u6A21\u677F\u5E8F\u5217\u5316\u540E ${stats.bytes} \u5B57\u8282\uFF0C\u8D85\u8FC7\u98DE\u4E66\u5355\u5361 ${limits.maxBytes} \u5B57\u8282\u4E0A\u9650\uFF0C\u4F1A\u88AB\u62D2\u7EDD\u53D1\u9001`
+    });
+  }
+}
+function createReport(errors, warnings, stats) {
+  return { ok: errors.length === 0, errors, warnings, stats };
+}
+function emptyStats() {
+  return {
+    bytes: 0,
+    elementCount: 0,
+    maxDepth: 0,
+    sections: [],
+    duplicateSections: [],
+    placeholders: [],
+    unknownPlaceholders: []
+  };
+}
+function resolveLimits(options) {
+  const source = isPlainObject(options) ? options : {};
+  const pick = (key) => Number.isFinite(source[key]) ? source[key] : DEFAULT_LIMITS[key];
+  return {
+    maxBytes: pick("maxBytes"),
+    warnBytes: pick("warnBytes"),
+    maxElements: pick("maxElements"),
+    maxDepth: pick("maxDepth")
+  };
+}
+function serializedBytes(template) {
+  let text;
+  try {
+    text = JSON.stringify(template);
+  } catch {
+    return 0;
+  }
+  if (typeof text !== "string") return 0;
+  return new TextEncoder().encode(text).length;
+}
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function describeValue(value) {
+  if (typeof value === "string") return `"${value}"`;
+  if (value === void 0) return "\u7F3A\u5931";
+  if (value === null) return "null";
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
+  if (Array.isArray(value)) return "\u6570\u7EC4";
+  if (typeof value === "object") return "\u5BF9\u8C61";
+  return `(${typeof value})`;
+}
+function joinPath(path, key) {
+  if (path === "") return key;
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`;
+}
+
 // client/index.jsx
 var h = import_react.default.createElement;
 var ENTRY_ID = "feishu-agent";
 var NS = "settings.feishu-agent";
 var EN = {
   title: "Feishu agent",
-  description: "Connect Feishu over the long connection. Private chats and group @-mentions start sessions; every request gets a live progress card.",
+  description: "Connect Feishu over the long connection. Private chats and group @-mentions start sessions; every request gets a live progress card. Check the connection and Feishu permissions right here.",
   connection: "Connection",
   appId: "App ID",
   appIdHint: "From Feishu Open Platform \u2192 Credentials. `env:FEISHU_APP_ID` reads the environment.",
@@ -121,6 +830,7 @@ var EN = {
   card: "Card",
   showTools: "Show the tool-call panel",
   showThinking: "Show the thinking panel",
+  foldCodeBlocks: "Fold code blocks in the conclusion",
   toolsExpanded: "Open the tool panel expanded",
   thinkingExpanded: "Open the thinking panel expanded",
   thinkingMaxChars: "Thinking characters kept",
@@ -136,7 +846,25 @@ var EN = {
   template: "Template",
   templateHint: "A built-in name (`ticket`, `minimal`) or a JSON file path under the plugin directory.",
   templateInline: "Inline template JSON",
-  templateInlineHint: "When non-empty this overrides the named template. Sections: ticket, progress, thinking, tools, result, footer.",
+  templateInlineHint: "When non-empty this overrides the named template. Sections: activity, ticket, progress, thinking, tools, result, footer.",
+  templateHelpTitle: "Not comfortable writing template JSON?",
+  templateHelpTeaser: "Template JSON is hand-written:",
+  templateHelpBody: "Let a DSH Agent draft it from your description, load the built-in template as a starting point, or copy the guidance prompt into any session.",
+  templateHelpAgent: "Ask an Agent to write it",
+  templateHelpStarter: "Load the built-in template",
+  templateHelpCopy: "Copy the guidance prompt",
+  templateHelpCopied: "Guidance prompt copied. Paste it into any DSH session.",
+  templateHelpSession: "Opened a session with the guidance prompt filled in. Add your requirements, then send it.",
+  templateHelpSessionFailed: "Could not open a session, so the guidance prompt was copied instead.",
+  templateHelpConfirmReplace: "Replace the current template JSON with the built-in template?",
+  templateHelpReference: "Quick reference",
+  templateHelpPlaceholders: "Placeholders",
+  templateHelpSections: "Sections",
+  templateHelpDocs: "Full tutorial: docs/card-template.md \xB7 Agent guide: docs/card-template-agent.md (both ship inside the plugin package).",
+  templateInlineEmpty: "Empty uses the named template above (ticket / minimal).",
+  templateInlineValid: "Template is valid",
+  templateInlineInvalid: "Template has errors",
+  templateInlineWarnings: "Warnings",
   interaction: "Approvals and questions",
   forwardApprovals: "Ask for tool approval on a card",
   forwardQuestions: "Ask questions on a card",
@@ -146,6 +874,15 @@ var EN = {
   attachmentsHint: "Downloading attachments needs the im:resource scope, which requires administrator approval.",
   attachmentsDirectory: "Inbox directory (workspace-relative)",
   maxBytes: "Maximum attachment size (bytes)",
+  reaction: "Message reactions",
+  reactionEnabled: "Add emoji reactions to the message that triggered the turn",
+  reactionHint: "Feishu reactions take emoji_type identifiers, not Unicode emoji: Typing while the turn runs, then DONE on success or PETRIFIED on failure. Emoji catalogue: Feishu Open Platform \u2192 Message reactions.",
+  reactionTyping: "Running emoji_type",
+  reactionTypingHint: "Default Typing. Must be a Feishu emoji_type identifier, not a Unicode emoji.",
+  reactionDone: "Success emoji_type",
+  reactionDoneHint: "Default DONE. Must be a Feishu emoji_type identifier, not a Unicode emoji.",
+  reactionFailed: "Failure emoji_type",
+  reactionFailedHint: "Default PETRIFIED. Must be a Feishu emoji_type identifier, not a Unicode emoji.",
   save: "Save",
   saving: "Saving\u2026",
   saved: "Saved",
@@ -156,6 +893,12 @@ var EN = {
   unavailable: "This plugin is not active in the current profile.",
   showAdvanced: "Show advanced",
   hideAdvanced: "Hide advanced",
+  settingsTabs: "Settings groups",
+  tabConnection: "Connection",
+  tabPermissions: "Access & permissions",
+  tabSession: "Session",
+  tabCard: "Card",
+  tabInteraction: "Interaction",
   colorBlue: "Blue",
   colorGreen: "Green",
   colorOrange: "Orange",
@@ -167,11 +910,71 @@ var EN = {
   colorPurple: "Purple",
   colorIndigo: "Indigo",
   colorCarmine: "Carmine",
-  colorWathet: "Wathet"
+  colorWathet: "Wathet",
+  statusLabel: "Connection status",
+  statusConnected: "Connected",
+  statusConnecting: "Connecting",
+  statusReconnecting: "Reconnecting",
+  statusDisconnected: "Disconnected",
+  statusError: "Error",
+  statusUnconfigured: "Not configured",
+  statusDetail: "Detail",
+  statusAppId: "App",
+  statusDomain: "Domain",
+  statusBot: "Bot",
+  statusLastEvent: "Last event",
+  statusConversations: "Conversations",
+  statusVersion: "Version",
+  statusRefresh: "Refresh",
+  statusReconnect: "Reconnect",
+  statusNever: "Never",
+  statusUnavailable: "This Host does not serve the Settings page web API.",
+  statusLoadFailed: "Could not read the connection status.",
+  permissionsTitle: "Permissions",
+  permissionsIntro: "The bridge needs the following Feishu app scopes. Check the tenant status here and request administrator authorization without leaving this page.",
+  permissionsCheck: "Check Feishu permissions",
+  permissionsRecheck: "Check again",
+  permissionsApply: "Request authorization",
+  permissionsChecking: "Checking permissions\u2026",
+  permissionsApplying: "Requesting authorization\u2026",
+  permissionsComplete: "All required permissions are granted.",
+  permissionsIncomplete: "Missing required permissions",
+  permissionsOptionalMissing: "Optional permissions are missing; the bridge keeps working with reduced features.",
+  permissionsGranted: "Granted",
+  permissionsPending: "Not granted yet",
+  permissionsUndeclared: "Not enabled for this app",
+  permissionsRequiredBadge: "Required",
+  permissionsOptionalBadge: "Optional",
+  permissionsOpenConsole: "Open developer console",
+  permissionsApplied: "Authorization requested. A tenant administrator still has to approve it.",
+  permissionsApplyDuplicate: "A request is already waiting for administrator approval.",
+  permissionsApplyCooldown: "The approval quota for this app version is exhausted; try again later.",
+  permissionsApplyNoPending: "There is nothing left to request.",
+  permissionsApplyAlreadyComplete: "Every required permission is already granted.",
+  permissionsApplyNotApplicable: "The current state cannot be requested through the API.",
+  permissionsApplyOverLimit: "The per-version approval quota is exhausted; enable the scope in the developer console.",
+  permissionsApplySuperScope: "This is a high-sensitivity scope; enable it in the developer console.",
+  permissionsFailed: "The permission operation failed.",
+  permissionsNotConfigured: "Fill in the credentials and save them before checking permissions.",
+  permissionsUnavailable: "Cannot check permissions: this Host does not serve the Settings page web API.",
+  permissionsCheckedAt: "Checked at",
+  permissionsPendingScopes: "Waiting for approval",
+  permissionsUndeclaredScopes: "Not enabled in the console",
+  permissionsWaitingApproval: "A tenant administrator can approve this request.",
+  scopeMessageSend: "Send and receive messages",
+  scopeMessageReceiveP2p: "Receive direct messages",
+  scopeMessageReceiveGroupAt: "Receive group @-mentions",
+  scopeMessageReceiveGroupAll: "Receive every group message",
+  scopeChatRead: "Read chat information",
+  scopeCardWrite: "Create and update cards",
+  scopeMessageReaction: "Add emoji reactions to messages",
+  scopeResourceDownload: "Download attachments",
+  scopeMessageQuotedPrivate: "Read quoted messages in direct messages",
+  scopeMessageQuotedGroup: "Read quoted messages in groups"
 };
 var ZH = {
   title: "\u98DE\u4E66 Agent",
-  description: "\u901A\u8FC7\u957F\u8FDE\u63A5\u63A5\u5165\u98DE\u4E66\u3002\u79C1\u804A\u4E0E\u7FA4\u804A @ \u90FD\u4F1A\u5F00\u542F\u4F1A\u8BDD\uFF0C\u6BCF\u6761\u8BF7\u6C42\u5F97\u5230\u4E00\u5F20\u5B9E\u65F6\u66F4\u65B0\u7684\u8FDB\u5EA6\u5361\u7247\u3002",
+  description: "\u901A\u8FC7\u957F\u8FDE\u63A5\u63A5\u5165\u98DE\u4E66\u3002\u79C1\u804A\u4E0E\u7FA4\u804A @ \u90FD\u4F1A\u5F00\u542F\u4F1A\u8BDD\uFF0C\u6BCF\u6761\u8BF7\u6C42\u5F97\u5230\u4E00\u5F20\u5B9E\u65F6\u66F4\u65B0\u7684\u8FDB\u5EA6\u5361\u7247\uFF1B\u8FD9\u91CC\u53EF\u4EE5\u67E5\u770B\u8FDE\u63A5\u72B6\u6001\u5E76\u6821\u9A8C\u98DE\u4E66\u6743\u9650\u3002",
   connection: "\u8FDE\u63A5",
   appId: "App ID",
   appIdHint: "\u5728\u98DE\u4E66\u5F00\u653E\u5E73\u53F0 \u2192 \u51ED\u8BC1\u4E0E\u57FA\u7840\u4FE1\u606F \u67E5\u770B\u3002\u586B `env:FEISHU_APP_ID` \u8868\u793A\u8BFB\u73AF\u5883\u53D8\u91CF\u3002",
@@ -222,6 +1025,7 @@ var ZH = {
   card: "\u5361\u7247",
   showTools: "\u663E\u793A\u5DE5\u5177\u8C03\u7528\u9762\u677F",
   showThinking: "\u663E\u793A\u601D\u8003\u6458\u8981\u9762\u677F",
+  foldCodeBlocks: "\u4EE3\u7801\u5757\u6298\u53E0\u663E\u793A",
   toolsExpanded: "\u5DE5\u5177\u9762\u677F\u9ED8\u8BA4\u5C55\u5F00",
   thinkingExpanded: "\u601D\u8003\u9762\u677F\u9ED8\u8BA4\u5C55\u5F00",
   thinkingMaxChars: "\u4FDD\u7559\u7684\u601D\u8003\u5B57\u7B26\u6570",
@@ -237,7 +1041,25 @@ var ZH = {
   template: "\u6A21\u677F",
   templateHint: "\u5185\u7F6E\u540D\uFF08`ticket`\u3001`minimal`\uFF09\u6216\u63D2\u4EF6\u76EE\u5F55\u4E0B\u7684 JSON \u6587\u4EF6\u8DEF\u5F84\u3002",
   templateInline: "\u5185\u8054\u6A21\u677F JSON",
-  templateInlineHint: "\u975E\u7A7A\u65F6\u8986\u76D6\u4E0A\u9762\u7684\u547D\u540D\u6A21\u677F\u3002\u53EF\u7528\u533A\u5757\uFF1Aticket\u3001progress\u3001thinking\u3001tools\u3001result\u3001footer\u3002",
+  templateInlineHint: "\u975E\u7A7A\u65F6\u8986\u76D6\u4E0A\u9762\u7684\u547D\u540D\u6A21\u677F\u3002\u53EF\u7528\u533A\u5757\uFF1Aactivity\u3001ticket\u3001progress\u3001thinking\u3001tools\u3001result\u3001footer\u3002",
+  templateHelpTitle: "\u4E0D\u4F1A\u5199\u6A21\u677F JSON\uFF1F",
+  templateHelpTeaser: "\u5361\u7247\u6A21\u677F\u9700\u8981\u624B\u5199 JSON\uFF1A",
+  templateHelpBody: "\u8BA9 DSH Agent \u6309\u4F60\u7684\u63CF\u8FF0\u4EE3\u5199\uFF1B\u6216\u4ECE\u5185\u7F6E\u6A21\u677F\u5F00\u59CB\u6539\uFF1B\u4E5F\u53EF\u4EE5\u590D\u5236\u5F15\u5BFC\u63D0\u793A\u8BCD\uFF0C\u7C98\u8D34\u5230\u4EFB\u610F Agent \u4F1A\u8BDD\u91CC\u3002",
+  templateHelpAgent: "\u8BA9 Agent \u5E2E\u6211\u5199",
+  templateHelpStarter: "\u586B\u5165\u5185\u7F6E\u6A21\u677F",
+  templateHelpCopy: "\u590D\u5236\u5F15\u5BFC\u63D0\u793A\u8BCD",
+  templateHelpCopied: "\u5F15\u5BFC\u63D0\u793A\u8BCD\u5DF2\u590D\u5236\uFF0C\u7C98\u8D34\u5230\u4EFB\u610F DSH \u4F1A\u8BDD\u5373\u53EF\u3002",
+  templateHelpSession: "\u5DF2\u6253\u5F00\u4F1A\u8BDD\u5E76\u586B\u597D\u5F15\u5BFC\u63D0\u793A\u8BCD\uFF0C\u8865\u5145\u4F60\u7684\u9700\u6C42\u540E\u53D1\u9001\u5373\u53EF\u3002",
+  templateHelpSessionFailed: "\u6CA1\u80FD\u6253\u5F00\u65B0\u4F1A\u8BDD\uFF0C\u5DF2\u6539\u4E3A\u590D\u5236\u5F15\u5BFC\u63D0\u793A\u8BCD\u3002",
+  templateHelpConfirmReplace: "\u7528\u5185\u7F6E\u6A21\u677F\u66FF\u6362\u5F53\u524D\u6A21\u677F JSON\uFF1F",
+  templateHelpReference: "\u901F\u67E5\u8868",
+  templateHelpPlaceholders: "\u5360\u4F4D\u7B26",
+  templateHelpSections: "\u533A\u5757",
+  templateHelpDocs: "\u5B8C\u6574\u6559\u7A0B\uFF1Adocs/card-template.md \xB7 Agent \u5F15\u5BFC\uFF1Adocs/card-template-agent.md\uFF08\u90FD\u968F\u63D2\u4EF6\u5305\u53D1\u5E03\uFF09\u3002",
+  templateInlineEmpty: "\u7559\u7A7A\u5219\u4F7F\u7528\u4E0A\u9762\u7684\u547D\u540D\u6A21\u677F\uFF08ticket / minimal\uFF09\u3002",
+  templateInlineValid: "\u6821\u9A8C\u901A\u8FC7",
+  templateInlineInvalid: "\u6A21\u677F\u6709\u9519\u8BEF",
+  templateInlineWarnings: "\u63D0\u9192",
   interaction: "\u5BA1\u6279\u4E0E\u63D0\u95EE",
   forwardApprovals: "\u5DE5\u5177\u5BA1\u6279\u53D1\u5361\u7247\u8BE2\u95EE",
   forwardQuestions: "\u53CD\u95EE\u53D1\u5361\u7247\u8BE2\u95EE",
@@ -247,6 +1069,15 @@ var ZH = {
   attachmentsHint: "\u4E0B\u8F7D\u9644\u4EF6\u9700\u8981 im:resource \u6743\u9650\uFF0C\u5C5E\u4E8E\u9700\u8981\u7BA1\u7406\u5458\u5BA1\u6279\u7684\u6743\u9650\u3002",
   attachmentsDirectory: "\u6536\u4EF6\u76EE\u5F55\uFF08\u76F8\u5BF9\u5DE5\u4F5C\u533A\uFF09",
   maxBytes: "\u9644\u4EF6\u5927\u5C0F\u4E0A\u9650\uFF08\u5B57\u8282\uFF09",
+  reaction: "\u6D88\u606F\u8868\u60C5\u56DE\u590D",
+  reactionEnabled: "\u7ED9\u89E6\u53D1\u4EFB\u52A1\u7684\u6D88\u606F\u52A0\u8868\u60C5\u56DE\u590D",
+  reactionHint: "\u98DE\u4E66\u7684\u56DE\u590D\u63A5\u53E3\u4F7F\u7528 emoji_type \u8868\u60C5\u6807\u8BC6\uFF08\u4E0D\u662F Unicode emoji\uFF09\uFF1A\u6267\u884C\u4E2D\u300CTyping\u300D\uFF0C\u5B8C\u6210\u540E\u300CDONE\u300D\uFF0C\u5931\u8D25\u6539\u300CPETRIFIED\u300D\u3002\u8868\u60C5\u6E05\u5355\u89C1\u98DE\u4E66\u5F00\u653E\u5E73\u53F0\u7684\u300C\u6D88\u606F\u8868\u60C5\u56DE\u590D\u300D\u6587\u6863\u3002",
+  reactionTyping: "\u6267\u884C\u4E2D\u7684 emoji_type",
+  reactionTypingHint: "\u9ED8\u8BA4 Typing\u3002\u586B\u98DE\u4E66 emoji_type \u6807\u8BC6\uFF0C\u4E0D\u662F Unicode emoji\u3002",
+  reactionDone: "\u5B8C\u6210\u65F6\u7684 emoji_type",
+  reactionDoneHint: "\u9ED8\u8BA4 DONE\u3002\u586B\u98DE\u4E66 emoji_type \u6807\u8BC6\uFF0C\u4E0D\u662F Unicode emoji\u3002",
+  reactionFailed: "\u5931\u8D25\u65F6\u7684 emoji_type",
+  reactionFailedHint: "\u9ED8\u8BA4 PETRIFIED\u3002\u586B\u98DE\u4E66 emoji_type \u6807\u8BC6\uFF0C\u4E0D\u662F Unicode emoji\u3002",
   save: "\u4FDD\u5B58",
   saving: "\u4FDD\u5B58\u4E2D\u2026",
   saved: "\u5DF2\u4FDD\u5B58",
@@ -257,6 +1088,12 @@ var ZH = {
   unavailable: "\u8BE5\u63D2\u4EF6\u672A\u5728\u5F53\u524D profile \u4E2D\u542F\u7528\u3002",
   showAdvanced: "\u663E\u793A\u9AD8\u7EA7\u9879",
   hideAdvanced: "\u6536\u8D77\u9AD8\u7EA7\u9879",
+  settingsTabs: "\u8BBE\u7F6E\u5206\u7EC4",
+  tabConnection: "\u8FDE\u63A5",
+  tabPermissions: "\u6743\u9650\u4E0E\u8BBF\u95EE",
+  tabSession: "\u4F1A\u8BDD",
+  tabCard: "\u5361\u7247",
+  tabInteraction: "\u4EA4\u4E92",
   colorBlue: "\u84DD\u8272",
   colorGreen: "\u7EFF\u8272",
   colorOrange: "\u6A59\u8272",
@@ -268,7 +1105,67 @@ var ZH = {
   colorPurple: "\u7D2B\u8272",
   colorIndigo: "\u975B\u84DD",
   colorCarmine: "\u6D0B\u7EA2",
-  colorWathet: "\u6D45\u84DD"
+  colorWathet: "\u6D45\u84DD",
+  statusLabel: "\u8FDE\u63A5\u72B6\u6001",
+  statusConnected: "\u5DF2\u8FDE\u63A5",
+  statusConnecting: "\u8FDE\u63A5\u4E2D",
+  statusReconnecting: "\u91CD\u8FDE\u4E2D",
+  statusDisconnected: "\u672A\u8FDE\u63A5",
+  statusError: "\u5F02\u5E38",
+  statusUnconfigured: "\u672A\u914D\u7F6E",
+  statusDetail: "\u8BE6\u60C5",
+  statusAppId: "\u5E94\u7528",
+  statusDomain: "\u57DF\u540D",
+  statusBot: "\u673A\u5668\u4EBA",
+  statusLastEvent: "\u6700\u8FD1\u4E8B\u4EF6",
+  statusConversations: "\u4F1A\u8BDD\u6570",
+  statusVersion: "\u7248\u672C",
+  statusRefresh: "\u5237\u65B0",
+  statusReconnect: "\u91CD\u65B0\u8FDE\u63A5",
+  statusNever: "\u4ECE\u672A",
+  statusUnavailable: "\u5F53\u524D\u5BBF\u4E3B\u672A\u63D0\u4F9B\u8BBE\u7F6E\u9875 Web API\u3002",
+  statusLoadFailed: "\u8BFB\u53D6\u8FDE\u63A5\u72B6\u6001\u5931\u8D25\u3002",
+  permissionsTitle: "\u6743\u9650",
+  permissionsIntro: "\u673A\u5668\u4EBA\u9700\u8981\u4EE5\u4E0B\u98DE\u4E66\u5E94\u7528\u6743\u9650\u3002\u53EF\u5728\u6B64\u6821\u9A8C\u79DF\u6237\u6388\u6743\u72B6\u6001\uFF0C\u5E76\u76F4\u63A5\u53D1\u8D77\u7BA1\u7406\u5458\u6388\u6743\uFF0C\u65E0\u9700\u79BB\u5F00\u672C\u9875\u3002",
+  permissionsCheck: "\u6821\u9A8C\u98DE\u4E66\u6743\u9650",
+  permissionsRecheck: "\u91CD\u65B0\u6821\u9A8C",
+  permissionsApply: "\u53D1\u8D77\u6388\u6743\u7533\u8BF7",
+  permissionsChecking: "\u6B63\u5728\u6821\u9A8C\u6743\u9650\u2026",
+  permissionsApplying: "\u6B63\u5728\u53D1\u8D77\u6388\u6743\u2026",
+  permissionsComplete: "\u5FC5\u9700\u6743\u9650\u5DF2\u9F50\u5168\u3002",
+  permissionsIncomplete: "\u7F3A\u5C11\u5FC5\u9700\u6743\u9650",
+  permissionsOptionalMissing: "\u90E8\u5206\u53EF\u9009\u6743\u9650\u672A\u6388\u6743\uFF0C\u673A\u5668\u4EBA\u5C06\u4EE5\u964D\u7EA7\u80FD\u529B\u7EE7\u7EED\u8FD0\u884C\u3002",
+  permissionsGranted: "\u5DF2\u6388\u6743",
+  permissionsPending: "\u5C1A\u672A\u6388\u6743",
+  permissionsUndeclared: "\u5E94\u7528\u672A\u5F00\u901A",
+  permissionsRequiredBadge: "\u5FC5\u9700",
+  permissionsOptionalBadge: "\u53EF\u9009",
+  permissionsOpenConsole: "\u6253\u5F00\u5F00\u53D1\u8005\u540E\u53F0",
+  permissionsApplied: "\u5DF2\u53D1\u8D77\u6388\u6743\u7533\u8BF7\uFF0C\u4ECD\u9700\u79DF\u6237\u7BA1\u7406\u5458\u5BA1\u6279\u3002",
+  permissionsApplyDuplicate: "\u5DF2\u6709\u7533\u8BF7\u5728\u7B49\u5F85\u7BA1\u7406\u5458\u5BA1\u6279\u3002",
+  permissionsApplyCooldown: "\u8BE5\u5E94\u7528\u7248\u672C\u7684\u5BA1\u6279\u914D\u989D\u5DF2\u7528\u5B8C\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",
+  permissionsApplyNoPending: "\u6CA1\u6709\u5F85\u7533\u8BF7\u7684\u6743\u9650\u3002",
+  permissionsApplyAlreadyComplete: "\u5FC5\u9700\u6743\u9650\u5747\u5DF2\u6388\u6743\u3002",
+  permissionsApplyNotApplicable: "\u5F53\u524D\u72B6\u6001\u65E0\u6CD5\u901A\u8FC7 API \u53D1\u8D77\u7533\u8BF7\u3002",
+  permissionsApplyOverLimit: "\u8BE5\u5E94\u7528\u7248\u672C\u7684\u5BA1\u6279\u914D\u989D\u5DF2\u7528\u5B8C\uFF0C\u8BF7\u5728\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u3002",
+  permissionsApplySuperScope: "\u8FD9\u662F\u9AD8\u654F\u611F\u6743\u9650\uFF0C\u53EA\u80FD\u5728\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u3002",
+  permissionsFailed: "\u6743\u9650\u64CD\u4F5C\u5931\u8D25\u3002",
+  permissionsNotConfigured: "\u8BF7\u5148\u586B\u5199\u51ED\u636E\u5E76\u4FDD\u5B58\uFF0C\u518D\u6821\u9A8C\u6743\u9650\u3002",
+  permissionsUnavailable: "\u65E0\u6CD5\u6821\u9A8C\uFF08\u5BBF\u4E3B\u672A\u63D0\u4F9B\u8BBE\u7F6E\u9875 Web API\uFF09\u3002",
+  permissionsCheckedAt: "\u6821\u9A8C\u65F6\u95F4",
+  permissionsPendingScopes: "\u7B49\u5F85\u5BA1\u6279",
+  permissionsUndeclaredScopes: "\u540E\u53F0\u672A\u5F00\u901A",
+  permissionsWaitingApproval: "\u53EF\u7531\u79DF\u6237\u7BA1\u7406\u5458\u5BA1\u6279\u8BE5\u7533\u8BF7\u3002",
+  scopeMessageSend: "\u6536\u53D1\u5355\u804A\u4E0E\u7FA4\u804A\u6D88\u606F",
+  scopeMessageReceiveP2p: "\u63A5\u6536\u5355\u804A\u6D88\u606F",
+  scopeMessageReceiveGroupAt: "\u63A5\u6536\u7FA4\u91CC @ \u673A\u5668\u4EBA\u7684\u6D88\u606F",
+  scopeMessageReceiveGroupAll: "\u63A5\u6536\u7FA4\u804A\u5168\u90E8\u6D88\u606F",
+  scopeChatRead: "\u8BFB\u7FA4\u4FE1\u606F",
+  scopeCardWrite: "\u521B\u5EFA\u4E0E\u66F4\u65B0\u5361\u7247",
+  scopeMessageReaction: "\u7ED9\u6D88\u606F\u6DFB\u52A0\u8868\u60C5\u56DE\u590D",
+  scopeResourceDownload: "\u4E0B\u8F7D\u6D88\u606F\u9644\u4EF6",
+  scopeMessageQuotedPrivate: "\u8BFB\u53D6\u5355\u804A\u91CC\u88AB\u5F15\u7528\u6D88\u606F\u7684\u5185\u5BB9",
+  scopeMessageQuotedGroup: "\u8BFB\u53D6\u7FA4\u804A\u91CC\u88AB\u5F15\u7528\u6D88\u606F\u7684\u5185\u5BB9"
 };
 var TEMPLATE_COLORS = [
   ["blue", "colorBlue"],
@@ -297,6 +1194,212 @@ var inputStyle = {
   fontSize: 13
 };
 var textareaStyle = { ...inputStyle, height: "auto", minHeight: 64, padding: "8px 10px", resize: "vertical", lineHeight: "20px" };
+var secondaryButtonStyle = {
+  height: 30,
+  padding: "0 12px",
+  borderRadius: 8,
+  border: "1px solid var(--dsw-alias-border-l1)",
+  background: "var(--dsw-alias-bg-layer-1)",
+  color: "var(--dsw-alias-label-primary)",
+  fontSize: 12,
+  cursor: "pointer"
+};
+var helpPanelStyle = {
+  marginBottom: 14,
+  padding: "12px 14px",
+  borderRadius: 10,
+  border: "1px dashed var(--dsw-alias-border-l2)",
+  background: "var(--dsw-alias-bg-layer-2)",
+  display: "flex",
+  flexDirection: "column",
+  gap: 8
+};
+var STATUS_POLL_INTERVAL_MS = 5e3;
+var STATUS_PHASE_KEYS = {
+  connected: "statusConnected",
+  connecting: "statusConnecting",
+  reconnecting: "statusReconnecting",
+  disconnected: "statusDisconnected",
+  error: "statusError",
+  unconfigured: "statusUnconfigured"
+};
+var STATUS_PHASE_COLORS = {
+  connected: "var(--dsw-alias-state-success-primary)",
+  connecting: "var(--dsw-alias-state-warn-primary)",
+  reconnecting: "var(--dsw-alias-state-warn-primary)",
+  disconnected: "var(--dsw-alias-state-idle-primary)",
+  error: "var(--dsw-alias-state-error-primary)",
+  unconfigured: "var(--dsw-alias-label-secondary)"
+};
+var SCOPE_LABEL_KEYS = {
+  "message.send": "scopeMessageSend",
+  "message.receive.p2p": "scopeMessageReceiveP2p",
+  "message.receive.groupAt": "scopeMessageReceiveGroupAt",
+  "message.receive.groupAll": "scopeMessageReceiveGroupAll",
+  "chat.read": "scopeChatRead",
+  "card.write": "scopeCardWrite",
+  "message.reaction": "scopeMessageReaction",
+  "resource.download": "scopeResourceDownload",
+  "message.quoted.private": "scopeMessageQuotedPrivate",
+  "message.quoted.group": "scopeMessageQuotedGroup"
+};
+var APPLY_CODE_KEYS = {
+  applied: "permissionsApplied",
+  duplicate: "permissionsApplyDuplicate",
+  cooldown: "permissionsApplyCooldown",
+  "no-pending": "permissionsApplyNoPending",
+  "already-complete": "permissionsApplyAlreadyComplete",
+  "not-applicable": "permissionsApplyNotApplicable",
+  "over-limit": "permissionsApplyOverLimit",
+  "super-scope": "permissionsApplySuperScope"
+};
+var SCOPE_STATUS_LABEL_KEYS = {
+  granted: "permissionsGranted",
+  pending: "permissionsPending",
+  undeclared: "permissionsUndeclared"
+};
+var SCOPE_STATUS_COLORS = {
+  granted: "var(--dsw-alias-state-success-primary)",
+  pending: "var(--dsw-alias-state-warn-primary)",
+  undeclared: "var(--dsw-alias-state-error-primary)",
+  unknown: "var(--dsw-alias-label-secondary)"
+};
+var statusCardStyle = {
+  marginBottom: 16,
+  padding: "12px 14px",
+  borderRadius: 10,
+  border: "1px solid var(--dsw-alias-border-l1)",
+  background: "var(--dsw-alias-bg-layer-2)",
+  display: "flex",
+  flexDirection: "column",
+  gap: 10
+};
+var statusHeadStyle = { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" };
+var statusDotStyle = { width: 8, height: 8, borderRadius: "50%", display: "inline-block", flexShrink: 0 };
+var statusGridStyle = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: "6px 14px" };
+var metaCellStyle = { display: "flex", flexDirection: "column", gap: 1, minWidth: 0 };
+var metaLabelStyle = { fontSize: 11, lineHeight: "16px", color: "var(--dsw-alias-label-secondary)" };
+var metaValueStyle = { fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-primary)", wordBreak: "break-word" };
+var metaMonoStyle = { ...metaValueStyle, fontFamily: "ui-monospace, monospace", fontSize: 11 };
+var statusActionsStyle = { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" };
+var permissionsPanelStyle = { display: "flex", flexDirection: "column", gap: 10 };
+var permissionsIntroStyle = { margin: 0, fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" };
+var permissionRowStyle = {
+  padding: "8px 10px",
+  borderRadius: 8,
+  background: "var(--dsw-alias-bg-layer-2)",
+  display: "flex",
+  flexDirection: "column",
+  gap: 3,
+  minWidth: 0
+};
+var badgeStyle = {
+  padding: "0 6px",
+  borderRadius: 6,
+  border: "1px solid var(--dsw-alias-border-l1)",
+  fontSize: 10,
+  lineHeight: "16px",
+  color: "var(--dsw-alias-label-secondary)",
+  whiteSpace: "nowrap"
+};
+var permissionScopesStyle = {
+  fontFamily: "ui-monospace, monospace",
+  fontSize: 10,
+  lineHeight: "15px",
+  color: "var(--dsw-alias-label-secondary)",
+  wordBreak: "break-all"
+};
+var permissionDetailStyle = { fontSize: 11, lineHeight: "16px", color: "var(--dsw-alias-label-secondary)", wordBreak: "break-word" };
+var permissionLinkStyle = { fontSize: 11, lineHeight: "16px", color: "var(--dsw-alias-brand-primary)", textDecoration: "none" };
+var permissionsBannerStyles = {
+  complete: {
+    padding: "8px 10px",
+    borderRadius: 8,
+    border: "1px solid var(--dsw-alias-state-success-primary)",
+    color: "var(--dsw-alias-state-success-primary)",
+    fontSize: 12,
+    lineHeight: "18px"
+  },
+  incomplete: {
+    padding: "8px 10px",
+    borderRadius: 8,
+    border: "1px solid var(--dsw-alias-state-warn-primary)",
+    color: "var(--dsw-alias-state-warn-primary)",
+    fontSize: 12,
+    lineHeight: "18px"
+  },
+  neutral: {
+    padding: "8px 10px",
+    borderRadius: 8,
+    border: "1px solid var(--dsw-alias-border-l1)",
+    color: "var(--dsw-alias-label-secondary)",
+    fontSize: 12,
+    lineHeight: "18px"
+  }
+};
+var permissionsPrimaryButtonStyle = {
+  height: 30,
+  padding: "0 14px",
+  borderRadius: 8,
+  border: "none",
+  background: "var(--dsw-alias-brand-primary)",
+  color: "#fff",
+  fontSize: 12,
+  cursor: "pointer"
+};
+function formatTimestamp(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return "";
+  try {
+    return new Date(value).toLocaleString();
+  } catch {
+    return "";
+  }
+}
+function maskDisplayAppId(raw) {
+  const value = String(raw ?? "");
+  if (value === "") return "";
+  return value.includes("\u2026") ? value : maskAppId(value);
+}
+function statusFailureOf(cause) {
+  if (cause instanceof ApiRequestError) {
+    return {
+      code: cause.code,
+      status: cause.status,
+      message: cause.message,
+      // A 404 means the deployment has no Settings API at all; that is a
+      // neutral state, not a red error the user should chase.
+      unavailable: cause.status === 404
+    };
+  }
+  return {
+    code: "request-failed",
+    status: null,
+    message: cause instanceof Error ? cause.message : String(cause),
+    unavailable: false
+  };
+}
+function permissionsFailureOf(cause) {
+  const requestError = cause instanceof ApiRequestError ? cause : null;
+  const message = requestError !== null ? requestError.message : cause instanceof Error ? cause.message : String(cause);
+  if (requestError !== null && requestError.status === 404) {
+    return { kind: "unavailable", code: "http-404", message, feishuCode: null };
+  }
+  const code = requestError !== null && typeof requestError.code === "string" ? requestError.code : "request-failed";
+  const details = requestError !== null && requestError.details !== null && typeof requestError.details === "object" ? requestError.details : null;
+  const feishuCode = details !== null && Number.isFinite(Number(details.feishuCode)) ? Number(details.feishuCode) : null;
+  if (code === "not-configured") return { kind: "not-configured", code, message, feishuCode: null };
+  if (code === "apply-failed" || code === "feishu-error") return { kind: "feishu", code, message, feishuCode };
+  return { kind: "failed", code, message, feishuCode: null };
+}
+function scopeStatusOf(requirement) {
+  if (requirement === null || typeof requirement !== "object") return "unknown";
+  if (requirement.satisfied === true) return "granted";
+  if (requirement.satisfied === false) {
+    const pending = Array.isArray(requirement.pendingAlternatives) ? requirement.pendingAlternatives : [];
+    return pending.length > 0 ? "pending" : "undeclared";
+  }
+  return "unknown";
+}
 function read(section, path, fallback) {
   let current = section;
   for (const key of path) {
@@ -359,7 +1462,124 @@ function Section({ title, children }) {
     children
   );
 }
+var SETTINGS_TABS = [
+  { key: "connection", label: "tabConnection" },
+  { key: "permissions", label: "tabPermissions" },
+  { key: "session", label: "tabSession" },
+  { key: "card", label: "tabCard" },
+  { key: "interaction", label: "tabInteraction" }
+];
+var tabBarStyle = {
+  display: "flex",
+  flexWrap: "wrap",
+  gap: 4,
+  marginBottom: 18,
+  borderBottom: "0.5px solid var(--dsw-alias-border-l2)"
+};
+function tabButtonStyle(active) {
+  return {
+    padding: "8px 12px",
+    marginBottom: -1,
+    border: "none",
+    borderBottom: active ? "2px solid var(--dsw-alias-brand-primary)" : "2px solid transparent",
+    borderRadius: "6px 6px 0 0",
+    background: "transparent",
+    color: active ? "var(--dsw-alias-label-primary)" : "var(--dsw-alias-label-secondary)",
+    fontSize: 13,
+    fontWeight: active ? 600 : 500,
+    cursor: "pointer"
+  };
+}
+function TabBar({ active, onSelect, onKeyDown, t, uid }) {
+  return h(
+    "div",
+    { role: "tablist", "aria-label": t("settingsTabs"), style: tabBarStyle, onKeyDown },
+    ...SETTINGS_TABS.map(
+      ({ key, label }) => h(
+        "button",
+        {
+          key,
+          type: "button",
+          role: "tab",
+          id: "feishu-agent-tab-" + key + "-" + uid,
+          "aria-controls": "feishu-agent-panel-" + key + "-" + uid,
+          "aria-selected": active === key,
+          tabIndex: active === key ? 0 : -1,
+          onClick: () => onSelect(key),
+          style: tabButtonStyle(active === key)
+        },
+        t(label)
+      )
+    )
+  );
+}
+function TabPanel({ tab, active, uid, children }) {
+  const open = active === tab;
+  return h(
+    "div",
+    {
+      role: "tabpanel",
+      id: "feishu-agent-panel-" + tab + "-" + uid,
+      "aria-labelledby": "feishu-agent-tab-" + tab + "-" + uid,
+      hidden: !open,
+      // The hidden attribute is enough in a browser reset, but an author rule
+      // on the host page could outrank the UA style; the inline display keeps
+      // it decisive.
+      style: open ? void 0 : { display: "none" }
+    },
+    children
+  );
+}
+function ReferenceTable({ title, rows }) {
+  return h(
+    "div",
+    null,
+    h("div", { style: { fontSize: 12, fontWeight: 600, marginBottom: 4, color: "var(--dsw-alias-label-primary)" } }, title),
+    h(
+      "table",
+      { style: { width: "100%", borderCollapse: "collapse", fontSize: 11, lineHeight: "16px" } },
+      h(
+        "tbody",
+        null,
+        ...rows.map(
+          ([name, meaning]) => h(
+            "tr",
+            { key: name },
+            h(
+              "td",
+              {
+                style: {
+                  padding: "2px 8px 2px 0",
+                  verticalAlign: "top",
+                  whiteSpace: "nowrap",
+                  fontFamily: "ui-monospace, monospace",
+                  color: "var(--dsw-alias-label-primary)"
+                }
+              },
+              name
+            ),
+            h(
+              "td",
+              { style: { padding: "2px 0", verticalAlign: "top", color: "var(--dsw-alias-label-secondary)" } },
+              meaning
+            )
+          )
+        )
+      )
+    )
+  );
+}
 var pluginSources = { form: null, catalog: null, settings: null };
+var pluginActions = { openAgentSession: null };
+async function copyText(text) {
+  try {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return false;
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
 var EMPTY_STORE = { getSnapshot: () => null, subscribe: () => () => {
 } };
 function useStoreSnapshot(store) {
@@ -480,6 +1700,376 @@ var PageBoundary = class extends import_react.default.Component {
     return this.props.children;
   }
 };
+function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
+  const [status, setStatus] = import_react.default.useState(null);
+  const [failure, setFailure] = import_react.default.useState(null);
+  const [loading, setLoading] = import_react.default.useState(false);
+  const [reconnecting, setReconnecting] = import_react.default.useState(false);
+  const disposed = import_react.default.useRef(false);
+  const inflight = import_react.default.useRef(false);
+  import_react.default.useEffect(() => () => {
+    disposed.current = true;
+  }, []);
+  const load = import_react.default.useCallback(async () => {
+    if (inflight.current) return;
+    inflight.current = true;
+    setLoading(true);
+    try {
+      const value = await fetchStatus();
+      if (disposed.current) return;
+      setStatus(value === null || typeof value !== "object" ? null : value);
+      setFailure(null);
+    } catch (cause) {
+      if (disposed.current) return;
+      setFailure(statusFailureOf(cause));
+    } finally {
+      inflight.current = false;
+      if (!disposed.current) setLoading(false);
+    }
+  }, []);
+  import_react.default.useEffect(() => {
+    load();
+    const timer = setInterval(() => load(), STATUS_POLL_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [load]);
+  import_react.default.useEffect(() => {
+    if (refreshToken > 0) load();
+  }, [refreshToken, load]);
+  const onReconnect = async () => {
+    if (reconnecting) return;
+    setReconnecting(true);
+    try {
+      const value = await reconnectBridge();
+      if (disposed.current) return;
+      if (value !== null && typeof value === "object" && value.status !== null && typeof value.status === "object") {
+        setStatus(value.status);
+      } else {
+        await load();
+      }
+      setFailure(null);
+    } catch (cause) {
+      if (!disposed.current) setFailure(statusFailureOf(cause));
+    } finally {
+      if (!disposed.current) setReconnecting(false);
+    }
+  };
+  const phase = status !== null && typeof status.phase === "string" ? status.phase : failure !== null ? "error" : "unknown";
+  const phaseKey = STATUS_PHASE_KEYS[phase];
+  const phaseLabel = failure !== null && status === null ? failure.unavailable ? t("statusUnavailable") : t("statusLoadFailed") : status === null ? t("loading") : phaseKey ? t(phaseKey) : t("statusLoadFailed");
+  const neverLoaded = status === null;
+  const dotColor = neverLoaded && failure !== null ? failure.unavailable ? "var(--dsw-alias-label-secondary)" : "var(--dsw-alias-state-error-primary)" : STATUS_PHASE_COLORS[phase] ?? "var(--dsw-alias-label-secondary)";
+  const hostedAppId = status !== null && typeof status.appId === "string" ? status.appId : "";
+  const appIdText = maskDisplayAppId(hostedAppId !== "" ? hostedAppId : formAppId) || "\u2014";
+  const hostedDomain = status !== null && typeof status.domain === "string" && status.domain !== "" ? status.domain : "";
+  const domainText = (hostedDomain !== "" ? hostedDomain : String(formDomain ?? "feishu")) === "lark" ? t("domainLark") : t("domainFeishu");
+  const botName = status !== null && typeof status.botName === "string" ? status.botName : "";
+  const lastEventText = status !== null && typeof status.lastEventAt === "number" && status.lastEventAt > 0 ? formatTimestamp(status.lastEventAt) || t("statusNever") : t("statusNever");
+  const conversationsText = status !== null && Number.isFinite(status.conversations) ? String(status.conversations) : "\u2014";
+  const versionText = status !== null && typeof status.version === "string" && status.version !== "" ? status.version : "\u2014";
+  const detailText = status !== null && (status.phase === "error" || status.phase === "disconnected") && typeof status.detail === "string" ? status.detail : "";
+  const meta = [
+    { key: "app", label: t("statusAppId"), value: appIdText, mono: true },
+    { key: "domain", label: t("statusDomain"), value: domainText, mono: false }
+  ];
+  if (botName !== "") meta.push({ key: "bot", label: t("statusBot"), value: botName, mono: false });
+  meta.push(
+    { key: "lastEvent", label: t("statusLastEvent"), value: lastEventText, mono: false },
+    { key: "conversations", label: t("statusConversations"), value: conversationsText, mono: true },
+    { key: "version", label: t("statusVersion"), value: versionText, mono: true }
+  );
+  const failureText = failure === null ? "" : failure.unavailable ? t("statusUnavailable") : (t("statusLoadFailed") + " " + (failure.message !== "" ? failure.message : "")).trim();
+  const reconnectDisabled = reconnecting || status === null || status.phase === "unconfigured" || status.phase === "connecting";
+  return h(
+    "div",
+    { "data-feishu-bridge-status": phase, style: statusCardStyle },
+    h(
+      "div",
+      { style: statusHeadStyle },
+      h("span", { style: { ...statusDotStyle, background: dotColor } }),
+      h("span", { style: { fontSize: 13, fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t("statusLabel")),
+      h("span", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, "\xB7 " + phaseLabel)
+    ),
+    failureText !== "" ? h(
+      "div",
+      {
+        role: "status",
+        style: {
+          fontSize: 12,
+          lineHeight: "18px",
+          color: failure !== null && failure.unavailable ? "var(--dsw-alias-label-secondary)" : "var(--dsw-alias-state-error-primary)"
+        }
+      },
+      failureText
+    ) : null,
+    detailText !== "" ? h("div", { style: permissionDetailStyle }, t("statusDetail") + " \xB7 " + detailText) : null,
+    h(
+      "div",
+      { style: statusGridStyle },
+      ...meta.map(
+        (entry) => h(
+          "div",
+          { key: entry.key, style: metaCellStyle },
+          h("span", { style: metaLabelStyle }, entry.label),
+          h("span", { style: entry.mono ? metaMonoStyle : metaValueStyle }, entry.value)
+        )
+      )
+    ),
+    h(
+      "div",
+      { style: statusActionsStyle },
+      h(
+        "button",
+        {
+          type: "button",
+          disabled: loading,
+          onClick: () => load(),
+          style: { ...secondaryButtonStyle, opacity: loading ? 0.6 : 1, cursor: loading ? "not-allowed" : "pointer" }
+        },
+        t("statusRefresh")
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          disabled: reconnectDisabled,
+          onClick: onReconnect,
+          style: { ...secondaryButtonStyle, opacity: reconnectDisabled ? 0.6 : 1, cursor: reconnectDisabled ? "not-allowed" : "pointer" }
+        },
+        reconnecting ? t("statusReconnecting") : t("statusReconnect")
+      )
+    )
+  );
+}
+function PermissionsPanel({ t, features }) {
+  const [phase, setPhase] = import_react.default.useState("idle");
+  const [checked, setChecked] = import_react.default.useState(null);
+  const [applied, setApplied] = import_react.default.useState(null);
+  const [failure, setFailure] = import_react.default.useState(null);
+  const disposed = import_react.default.useRef(false);
+  import_react.default.useEffect(() => () => {
+    disposed.current = true;
+  }, []);
+  const performApply = import_react.default.useCallback(async () => {
+    setPhase("applying");
+    setFailure(null);
+    try {
+      const value = await applyPermissions();
+      if (disposed.current) return;
+      setApplied(value !== null && typeof value === "object" ? value : null);
+      if (value !== null && typeof value === "object" && value.check !== null && typeof value.check === "object") {
+        setChecked(value.check);
+      }
+    } catch (cause) {
+      if (!disposed.current) setFailure(permissionsFailureOf(cause));
+    } finally {
+      if (!disposed.current) setPhase("idle");
+    }
+  }, []);
+  const runCheck = import_react.default.useCallback(async () => {
+    if (phase !== "idle") return;
+    setPhase("checking");
+    setFailure(null);
+    setApplied(null);
+    try {
+      const value = await checkPermissions();
+      if (disposed.current) return;
+      setChecked(value !== null && typeof value === "object" ? value : null);
+      if (value !== null && typeof value === "object" && value.complete === false && value.canApply === true) {
+        await performApply();
+      }
+    } catch (cause) {
+      if (!disposed.current) setFailure(permissionsFailureOf(cause));
+    } finally {
+      if (!disposed.current) setPhase("idle");
+    }
+  }, [phase, performApply]);
+  const onApply = () => {
+    if (phase !== "idle") return;
+    performApply();
+  };
+  const requirements = checked !== null && Array.isArray(checked.requirements) ? checked.requirements : requirementsFor(features);
+  const consoleBase = checked !== null && typeof checked.consoleBase === "string" ? checked.consoleBase : "";
+  const missingRequired = checked !== null && Array.isArray(checked.missingRequired) ? checked.missingRequired : [];
+  const missingOptional = checked !== null && Array.isArray(checked.missingOptional) ? checked.missingOptional : [];
+  const pendingScopes = checked !== null && Array.isArray(checked.pendingScopes) ? checked.pendingScopes : [];
+  const undeclaredScopes = checked !== null && Array.isArray(checked.undeclaredScopes) ? checked.undeclaredScopes : [];
+  const busy = phase !== "idle";
+  const canApply = checked !== null && checked.complete === false && checked.canApply === true;
+  const scopeRow = (requirement) => {
+    const state = scopeStatusOf(requirement);
+    const alternatives = Array.isArray(requirement.anyOf) ? requirement.anyOf.map(String) : [];
+    const labelKey = SCOPE_LABEL_KEYS[requirement.key];
+    const label = labelKey ? t(labelKey) : String(requirement.label?.zh ?? requirement.label?.en ?? requirement.key ?? "");
+    const stateLabelKey = SCOPE_STATUS_LABEL_KEYS[state];
+    const stateLabel = stateLabelKey ? t(stateLabelKey) : "";
+    const grantedScope = requirement.grantedScope === null || requirement.grantedScope === void 0 ? "" : String(requirement.grantedScope);
+    const undeclaredScope = Array.isArray(requirement.undeclaredAlternatives) && requirement.undeclaredAlternatives.length > 0 ? String(requirement.undeclaredAlternatives[0]) : alternatives[0] ?? "";
+    const details = [];
+    if (state === "granted" && grantedScope !== "") {
+      details.push(h("div", { key: "granted", style: permissionDetailStyle }, "\u2713 " + grantedScope));
+    } else if (state === "pending") {
+      details.push(h("div", { key: "pending", style: permissionDetailStyle }, t("permissionsWaitingApproval")));
+    } else if (state === "undeclared") {
+      details.push(
+        h(
+          "div",
+          { key: "undeclared", style: permissionDetailStyle },
+          consoleBase !== "" && undeclaredScope !== "" ? h(
+            "a",
+            {
+              href: scopeConsoleUrl(consoleBase, undeclaredScope),
+              target: "_blank",
+              rel: "noreferrer",
+              style: permissionLinkStyle
+            },
+            t("permissionsOpenConsole")
+          ) : h("span", null, t("permissionsUndeclared"))
+        )
+      );
+    }
+    return h(
+      "div",
+      { key: String(requirement.key ?? label), "data-feishu-scope-status": state, style: permissionRowStyle },
+      h(
+        "div",
+        { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } },
+        h(
+          "span",
+          { style: { fontSize: 12, lineHeight: "18px", fontWeight: 500, color: "var(--dsw-alias-label-primary)" } },
+          label
+        ),
+        h("span", { style: badgeStyle }, requirement.required ? t("permissionsRequiredBadge") : t("permissionsOptionalBadge")),
+        stateLabel !== "" ? h(
+          "span",
+          { style: { marginLeft: "auto", fontSize: 11, lineHeight: "16px", color: SCOPE_STATUS_COLORS[state] } },
+          stateLabel
+        ) : null
+      ),
+      h("div", { style: permissionScopesStyle }, alternatives.join(" \xB7 ")),
+      ...details
+    );
+  };
+  const banner = checked === null || typeof checked.complete !== "boolean" ? null : h(
+    "div",
+    { role: "status", style: checked.complete ? permissionsBannerStyles.complete : permissionsBannerStyles.incomplete },
+    checked.complete ? t("permissionsComplete") : t("permissionsIncomplete") + " \xB7 " + missingRequired.length
+  );
+  const metaNodes = [];
+  if (checked !== null && typeof checked.checkedAt === "number" && checked.checkedAt > 0) {
+    metaNodes.push(
+      h(
+        "div",
+        { key: "checkedAt", style: permissionDetailStyle },
+        t("permissionsCheckedAt") + " \xB7 " + (formatTimestamp(checked.checkedAt) || "\u2014")
+      )
+    );
+  }
+  if (pendingScopes.length > 0) {
+    metaNodes.push(
+      h(
+        "div",
+        { key: "pendingScopes", style: permissionDetailStyle },
+        t("permissionsPendingScopes") + " \xB7 ",
+        h("span", { style: permissionScopesStyle }, pendingScopes.join(" \xB7 "))
+      )
+    );
+  }
+  if (undeclaredScopes.length > 0) {
+    metaNodes.push(
+      h(
+        "div",
+        { key: "undeclaredScopes", style: permissionDetailStyle },
+        t("permissionsUndeclaredScopes") + " \xB7 ",
+        h("span", { style: permissionScopesStyle }, undeclaredScopes.join(" \xB7 "))
+      )
+    );
+  }
+  let appliedNode = null;
+  if (applied !== null) {
+    const codeKey = APPLY_CODE_KEYS[applied.code];
+    const appliedText = codeKey ? t(codeKey) : t("permissionsApplied");
+    const message = typeof applied.message === "string" && applied.message !== "" && applied.message !== appliedText ? applied.message : "";
+    appliedNode = h(
+      "div",
+      { role: "status", style: applied.code === "applied" ? permissionsBannerStyles.complete : permissionsBannerStyles.neutral },
+      message === "" ? appliedText : appliedText + " \xB7 " + message
+    );
+  }
+  let failureNode = null;
+  if (failure !== null) {
+    let text = "";
+    let muted = false;
+    if (failure.kind === "unavailable") {
+      text = t("permissionsUnavailable");
+      muted = true;
+    } else if (failure.kind === "not-configured") {
+      text = t("permissionsNotConfigured");
+      muted = true;
+    } else if (failure.kind === "feishu") {
+      const hint = failure.feishuCode === 212003 ? t("permissionsApplyOverLimit") : failure.feishuCode === 212001 ? t("permissionsApplySuperScope") : "";
+      text = [failure.message, hint].filter((part) => typeof part === "string" && part !== "").join(" \xB7 ");
+    } else {
+      text = (t("permissionsFailed") + " " + failure.message).trim();
+    }
+    failureNode = h(
+      "div",
+      {
+        role: "alert",
+        style: {
+          fontSize: 12,
+          lineHeight: "18px",
+          color: muted ? "var(--dsw-alias-label-secondary)" : "var(--dsw-alias-state-error-primary)",
+          wordBreak: "break-word"
+        }
+      },
+      text
+    );
+  }
+  const primaryLabel = phase === "checking" ? t("permissionsChecking") : phase === "applying" ? t("permissionsApplying") : checked !== null ? t("permissionsRecheck") : t("permissionsCheck");
+  return h(
+    "div",
+    { "data-feishu-permissions": phase, style: permissionsPanelStyle },
+    h("p", { style: permissionsIntroStyle }, t("permissionsIntro")),
+    banner,
+    missingOptional.length > 0 ? h("div", { style: permissionDetailStyle }, t("permissionsOptionalMissing") + " \xB7 " + missingOptional.length) : null,
+    h("div", { style: { display: "flex", flexDirection: "column", gap: 6 } }, ...requirements.map(scopeRow)),
+    ...metaNodes,
+    appliedNode,
+    failureNode,
+    h(
+      "div",
+      { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } },
+      h(
+        "button",
+        {
+          type: "button",
+          disabled: busy,
+          onClick: runCheck,
+          style: {
+            ...permissionsPrimaryButtonStyle,
+            opacity: busy ? 0.6 : 1,
+            cursor: busy ? "not-allowed" : "pointer"
+          }
+        },
+        primaryLabel
+      ),
+      canApply ? h(
+        "button",
+        {
+          type: "button",
+          disabled: busy,
+          onClick: onApply,
+          style: {
+            ...secondaryButtonStyle,
+            opacity: busy ? 0.6 : 1,
+            cursor: busy ? "not-allowed" : "pointer"
+          }
+        },
+        t("permissionsApply")
+      ) : null
+    )
+  );
+}
 function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, settings }) {
   const [advanced, setAdvanced] = import_react.default.useState(false);
   const [draft, setDraft] = import_react.default.useState({});
@@ -487,6 +2077,10 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
   const [failed, setFailed] = import_react.default.useState(false);
   const [savedAt, setSavedAt] = import_react.default.useState(0);
   const [saveError, setSaveError] = import_react.default.useState("");
+  const [helpNote, setHelpNote] = import_react.default.useState("");
+  const [statusRefreshToken, setStatusRefreshToken] = import_react.default.useState(0);
+  const [activeTab, setActiveTab] = import_react.default.useState("connection");
+  const tabUid = import_react.default.useId();
   import_react.default.useEffect(() => {
     if (typeof loadCatalog === "function") loadCatalog();
   }, []);
@@ -508,6 +2102,103 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
   const current = (path, fallback) => {
     const key = path.join(".");
     return key in draft ? draft[key] : read(value, path, fallback);
+  };
+  const inlineTemplate = String(current(["card", "templateInline"], "") ?? "");
+  const inlineReport = inlineTemplate.trim().length > 0 ? validateCardTemplate(inlineTemplate) : null;
+  const templatePrompt = () => buildCardAgentPrompt(String(current(["card", "templateInline"], "") ?? ""));
+  const onOpenAgent = async () => {
+    const prompt = templatePrompt();
+    let opened = false;
+    try {
+      opened = pluginActions.openAgentSession?.(prompt) === true;
+    } catch {
+      opened = false;
+    }
+    if (opened) {
+      setHelpNote(t("templateHelpSession"));
+      return;
+    }
+    const copied = await copyText(prompt);
+    setHelpNote(copied ? t("templateHelpCopied") : t("templateHelpSessionFailed"));
+  };
+  const onCopyPrompt = async () => {
+    const copied = await copyText(templatePrompt());
+    setHelpNote(copied ? t("templateHelpCopied") : t("templateHelpSessionFailed"));
+  };
+  const onLoadStarter = () => {
+    const existing = String(current(["card", "templateInline"], "") ?? "");
+    if (existing.trim().length > 0 && typeof window !== "undefined" && typeof window.confirm === "function") {
+      if (!window.confirm(t("templateHelpConfirmReplace"))) return;
+    }
+    edit(["card", "templateInline"], starterTemplateJson());
+    setHelpNote("");
+  };
+  const templateStatus = () => {
+    if (inlineReport === null) {
+      return h(
+        "div",
+        { style: { marginTop: 6, fontSize: 11, color: "var(--dsw-alias-label-secondary)" } },
+        t("templateInlineEmpty")
+      );
+    }
+    const stats = inlineReport.stats;
+    const summaryText = `${stats.bytes} B \xB7 ${stats.elementCount} \u5143\u7D20 \xB7 ${stats.sections.length} \u533A\u5757 \xB7 ${stats.placeholders.length} \u5360\u4F4D\u7B26`;
+    const rows = [];
+    if (inlineReport.errors.length > 0) {
+      rows.push(
+        h(
+          "div",
+          { key: "head", style: { color: "var(--dsw-alias-state-error-primary)", fontSize: 12 } },
+          `${t("templateInlineInvalid")} \xB7 ${summaryText}`
+        )
+      );
+      inlineReport.errors.slice(0, 4).forEach((issue, index) => {
+        rows.push(
+          h(
+            "div",
+            {
+              key: `error-${index}`,
+              style: {
+                color: "var(--dsw-alias-state-error-primary)",
+                fontSize: 11,
+                lineHeight: "16px"
+              }
+            },
+            `${issue.code}${issue.path ? ` @ ${issue.path}` : ""}\uFF1A${issue.message}`
+          )
+        );
+      });
+      if (inlineReport.errors.length > 4) {
+        rows.push(
+          h(
+            "div",
+            { key: "error-more", style: { fontSize: 11, color: "var(--dsw-alias-label-secondary)" } },
+            `\u2026\u8FD8\u6709 ${inlineReport.errors.length - 4} \u6761\u9519\u8BEF`
+          )
+        );
+      }
+    } else {
+      rows.push(
+        h(
+          "div",
+          { key: "head", style: { color: "var(--dsw-alias-state-success-primary)", fontSize: 12 } },
+          `\u2713 ${t("templateInlineValid")} \xB7 ${summaryText}`
+        )
+      );
+      inlineReport.warnings.slice(0, 4).forEach((issue, index) => {
+        rows.push(
+          h(
+            "div",
+            {
+              key: `warning-${index}`,
+              style: { color: "var(--dsw-alias-state-warn-primary)", fontSize: 11, lineHeight: "16px" }
+            },
+            `${t("templateInlineWarnings")} \xB7 ${issue.code}${issue.path ? ` @ ${issue.path}` : ""}\uFF1A${issue.message}`
+          )
+        );
+      });
+    }
+    return h("div", { style: { marginTop: 6, display: "flex", flexDirection: "column", gap: 2 } }, ...rows);
   };
   const onSave = async () => {
     setBusy(true);
@@ -536,6 +2227,7 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
       }
       setDraft({});
       setSavedAt(Date.now());
+      setStatusRefreshToken((token) => token + 1);
       if (typeof onSaved === "function") onSaved();
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : String(error));
@@ -742,6 +2434,15 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
       )
     );
   };
+  const onTabKeyDown = (event) => {
+    const offset = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+    if (offset === 0) return;
+    event.preventDefault();
+    const index = SETTINGS_TABS.findIndex((entry) => entry.key === activeTab);
+    const next = SETTINGS_TABS[(index + offset + SETTINGS_TABS.length) % SETTINGS_TABS.length];
+    setActiveTab(next.key);
+    if (typeof document !== "undefined") document.getElementById("feishu-agent-tab-" + next.key + "-" + tabUid)?.focus();
+  };
   const colorOptions = TEMPLATE_COLORS.map(([color, key]) => [color, key]);
   return h(
     "div",
@@ -752,212 +2453,361 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
       h("h2", { style: { margin: "0 0 6px", fontSize: 16, fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t("title")),
       h("p", { style: { margin: 0, fontSize: 13, lineHeight: "20px", color: "var(--dsw-alias-label-secondary)" } }, t("description"))
     ),
+    h(TabBar, { active: activeTab, onSelect: setActiveTab, onKeyDown: onTabKeyDown, t, uid: tabUid }),
     h(
-      Section,
-      { title: t("connection") },
-      textField(["connection", "appId"], t("appId"), t("appIdHint")),
+      TabPanel,
+      { tab: "connection", active: activeTab, uid: tabUid },
       h(
-        Field,
-        { label: t("appSecret"), hint: t("appSecretHint") },
-        h("input", {
-          type: "password",
-          value: secretInput,
-          disabled,
-          placeholder: secretStored ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\uFF08" + t("appSecretStored") + "\uFF09" : "",
-          autoComplete: "new-password",
-          onChange: (event) => {
-            setDraft((currentDraft) => ({ ...currentDraft, secret: event.target.value, clearSecret: false }));
-            setFailed(false);
-          },
-          style: inputStyle
+        Section,
+        { title: t("connection") },
+        h(BridgeStatusCard, {
+          t,
+          refreshToken: statusRefreshToken,
+          formAppId: String(current(["connection", "appId"], "") ?? ""),
+          formDomain: String(current(["connection", "domain"], "feishu") ?? "feishu")
         }),
-        secretStored ? h(
-          "label",
-          { style: { display: "flex", gap: 6, alignItems: "center", fontSize: 12, color: "var(--dsw-alias-label-secondary)" } },
+        textField(["connection", "appId"], t("appId"), t("appIdHint")),
+        h(
+          Field,
+          { label: t("appSecret"), hint: t("appSecretHint") },
           h("input", {
-            type: "checkbox",
-            checked: draft.clearSecret === true,
+            type: "password",
+            value: secretInput,
             disabled,
+            placeholder: secretStored ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\uFF08" + t("appSecretStored") + "\uFF09" : "",
+            autoComplete: "new-password",
             onChange: (event) => {
-              setDraft((currentDraft) => ({ ...currentDraft, clearSecret: event.target.checked, secret: "" }));
+              setDraft((currentDraft) => ({ ...currentDraft, secret: event.target.value, clearSecret: false }));
               setFailed(false);
-            }
+            },
+            style: inputStyle
           }),
-          t("appSecretClear")
-        ) : null
-      ),
-      selectField(["connection", "domain"], t("domain"), [
-        ["feishu", "domainFeishu"],
-        ["lark", "domainLark"]
-      ]),
-      h(
-        "div",
-        { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
-        selectField(["connection", "logLevel"], t("logLevel"), [
-          ["error", "error"],
-          ["warn", "warn"],
-          ["info", "info"],
-          ["debug", "debug"]
+          secretStored ? h(
+            "label",
+            { style: { display: "flex", gap: 6, alignItems: "center", fontSize: 12, color: "var(--dsw-alias-label-secondary)" } },
+            h("input", {
+              type: "checkbox",
+              checked: draft.clearSecret === true,
+              disabled,
+              onChange: (event) => {
+                setDraft((currentDraft) => ({ ...currentDraft, clearSecret: event.target.checked, secret: "" }));
+                setFailed(false);
+              }
+            }),
+            t("appSecretClear")
+          ) : null
+        ),
+        selectField(["connection", "domain"], t("domain"), [
+          ["feishu", "domainFeishu"],
+          ["lark", "domainLark"]
         ]),
+        h(
+          "div",
+          { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
+          selectField(["connection", "logLevel"], t("logLevel"), [
+            ["error", "error"],
+            ["warn", "warn"],
+            ["info", "info"],
+            ["debug", "debug"]
+          ]),
+          h(Toggle, {
+            label: t("debug"),
+            checked: current(["connection", "debug"], false) === true,
+            disabled,
+            onChange: (next) => edit(["connection", "debug"], next)
+          })
+        )
+      )
+    ),
+    h(
+      TabPanel,
+      { tab: "permissions", active: activeTab, uid: tabUid },
+      h(
+        Section,
+        { title: t("permissionsTitle") },
+        h(PermissionsPanel, {
+          t,
+          features: {
+            requireMentionInGroup: current(["access", "requireMentionInGroup"], true) === true,
+            attachmentsEnabled: current(["attachments", "enabled"], true) === true,
+            quotedContext: current(["session", "context", "quoted"], true) !== false
+          }
+        })
+      ),
+      h(
+        Section,
+        { title: t("access") },
+        selectField(["access", "mode"], t("mode"), [
+          ["open", "modeOpen"],
+          ["allowlist", "modeAllowlist"]
+        ]),
+        String(current(["access", "mode"], "open")) === "allowlist" ? h(
+          "div",
+          null,
+          listField(["access", "allowUsers"], t("allowUsers"), t("allowUsersHint")),
+          listField(["access", "allowChats"], t("allowChats"), t("allowChatsHint"))
+        ) : null,
         h(Toggle, {
-          label: t("debug"),
-          checked: current(["connection", "debug"], false) === true,
+          label: t("requireMention"),
+          checked: current(["access", "requireMentionInGroup"], true) === true,
           disabled,
-          onChange: (next) => edit(["connection", "debug"], next)
+          onChange: (next) => edit(["access", "requireMentionInGroup"], next)
         })
       )
     ),
     h(
-      Section,
-      { title: t("access") },
-      selectField(["access", "mode"], t("mode"), [
-        ["open", "modeOpen"],
-        ["allowlist", "modeAllowlist"]
-      ]),
-      String(current(["access", "mode"], "open")) === "allowlist" ? h(
-        "div",
-        null,
-        listField(["access", "allowUsers"], t("allowUsers"), t("allowUsersHint")),
-        listField(["access", "allowChats"], t("allowChats"), t("allowChatsHint"))
-      ) : null,
-      h(Toggle, {
-        label: t("requireMention"),
-        checked: current(["access", "requireMentionInGroup"], true) === true,
-        disabled,
-        onChange: (next) => edit(["access", "requireMentionInGroup"], next)
-      })
-    ),
-    h(
-      Section,
-      { title: t("session") },
-      textField(["session", "workspace"], t("workspace"), t("workspaceHint"), { placeholder: "/home/me/Projects/foo" }),
-      modelField(),
-      effortField(),
-      presetField(),
-      catalog?.error ? h(
-        "div",
-        {
-          role: "status",
-          style: { marginBottom: 14, fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" }
-        },
-        `${t("catalogUnavailable")}\uFF08${catalog.error}\uFF09`
-      ) : null,
+      TabPanel,
+      { tab: "session", active: activeTab, uid: tabUid },
       h(
-        "div",
-        { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
-        numberField(["session", "idleTimeoutMin"], t("idleTimeoutMin"), t("idleTimeoutHint")),
-        numberField(["session", "maxSessions"], t("maxSessions"))
-      ),
-      selectField(["session", "busyMode"], t("busyMode"), [
-        ["steer", "busySteer"],
-        ["queue", "busyQueue"],
-        ["reject", "busyReject"]
-      ])
-    ),
-    h(
-      Section,
-      { title: t("agentPromptSection") },
-      textAreaField(["session", "prompt"], t("agentPrompt"), t("agentPromptHint"), 5)
-    ),
-    h(
-      Section,
-      { title: t("card") },
-      h(Toggle, {
-        label: t("showTools"),
-        checked: current(["card", "showTools"], true) === true,
-        disabled,
-        onChange: (next) => edit(["card", "showTools"], next)
-      }),
-      h(Toggle, {
-        label: t("showThinking"),
-        checked: current(["card", "showThinking"], true) === true,
-        disabled,
-        onChange: (next) => edit(["card", "showThinking"], next)
-      }),
-      h(Toggle, {
-        label: t("showFooter"),
-        checked: current(["card", "showFooter"], true) === true,
-        disabled,
-        onChange: (next) => edit(["card", "showFooter"], next)
-      }),
-      h(Toggle, {
-        label: t("showAdvanced"),
-        checked: advanced,
-        onChange: setAdvanced
-      }),
-      advanced ? h(
-        "div",
-        { style: { marginTop: 8 } },
-        textField(["card", "template"], t("template"), t("templateHint"), { placeholder: "ticket" }),
-        h(
-          Field,
-          { label: t("templateInline"), hint: t("templateInlineHint") },
-          h("textarea", {
-            value: String(current(["card", "templateInline"], "") ?? ""),
-            disabled,
-            onChange: (event) => edit(["card", "templateInline"], event.target.value),
-            style: { ...textareaStyle, minHeight: 120, fontFamily: "ui-monospace, monospace", fontSize: 12 }
-          })
-        ),
-        h(
+        Section,
+        { title: t("session") },
+        textField(["session", "workspace"], t("workspace"), t("workspaceHint"), { placeholder: "/home/me/Projects/foo" }),
+        modelField(),
+        effortField(),
+        presetField(),
+        catalog?.error ? h(
           "div",
-          { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 } },
-          selectField(["card", "runningTemplate"], t("runningTemplate"), colorOptions),
-          selectField(["card", "successTemplate"], t("successTemplate"), colorOptions),
-          selectField(["card", "partialTemplate"], t("partialTemplate"), colorOptions),
-          selectField(["card", "failedTemplate"], t("failedTemplate"), colorOptions),
-          selectField(["card", "stoppedTemplate"], t("stoppedTemplate"), colorOptions)
-        ),
-        h(Toggle, {
-          label: t("toolsExpanded"),
-          checked: current(["card", "toolsExpanded"], false) === true,
-          disabled,
-          onChange: (next) => edit(["card", "toolsExpanded"], next)
-        }),
-        h(Toggle, {
-          label: t("thinkingExpanded"),
-          checked: current(["card", "thinkingExpanded"], false) === true,
-          disabled,
-          onChange: (next) => edit(["card", "thinkingExpanded"], next)
-        }),
+          {
+            role: "status",
+            style: { marginBottom: 14, fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" }
+          },
+          `${t("catalogUnavailable")}\uFF08${catalog.error}\uFF09`
+        ) : null,
         h(
           "div",
           { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
-          numberField(["card", "thinkingMaxChars"], t("thinkingMaxChars")),
-          numberField(["card", "toolMaxChars"], t("toolMaxChars")),
-          numberField(["card", "updateIntervalMs"], t("updateIntervalMs"), t("updateIntervalHint"))
+          numberField(["session", "idleTimeoutMin"], t("idleTimeoutMin"), t("idleTimeoutHint")),
+          numberField(["session", "maxSessions"], t("maxSessions"))
+        ),
+        selectField(["session", "busyMode"], t("busyMode"), [
+          ["steer", "busySteer"],
+          ["queue", "busyQueue"],
+          ["reject", "busyReject"]
+        ])
+      ),
+      h(
+        Section,
+        { title: t("agentPromptSection") },
+        textAreaField(["session", "prompt"], t("agentPrompt"), t("agentPromptHint"), 5)
+      )
+    ),
+    h(
+      TabPanel,
+      { tab: "card", active: activeTab, uid: tabUid },
+      h(
+        Section,
+        { title: t("card") },
+        h(Toggle, {
+          label: t("showTools"),
+          checked: current(["card", "showTools"], true) === true,
+          disabled,
+          onChange: (next) => edit(["card", "showTools"], next)
+        }),
+        h(Toggle, {
+          label: t("showThinking"),
+          checked: current(["card", "showThinking"], true) === true,
+          disabled,
+          onChange: (next) => edit(["card", "showThinking"], next)
+        }),
+        h(Toggle, {
+          label: t("foldCodeBlocks"),
+          checked: current(["card", "foldCodeBlocks"], true) === true,
+          disabled,
+          onChange: (next) => edit(["card", "foldCodeBlocks"], next)
+        }),
+        h(Toggle, {
+          label: t("showFooter"),
+          checked: current(["card", "showFooter"], true) === true,
+          disabled,
+          onChange: (next) => edit(["card", "showFooter"], next)
+        }),
+        h(Toggle, {
+          label: t("showAdvanced"),
+          checked: advanced,
+          onChange: setAdvanced
+        }),
+        advanced ? null : h(
+          "div",
+          { style: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 4 } },
+          h(
+            "span",
+            { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } },
+            t("templateHelpTeaser")
+          ),
+          h(
+            "button",
+            { type: "button", disabled, onClick: onOpenAgent, style: secondaryButtonStyle },
+            t("templateHelpAgent")
+          )
+        ),
+        advanced ? h(
+          "div",
+          { style: { marginTop: 8 } },
+          h(
+            "div",
+            { style: helpPanelStyle },
+            h(
+              "div",
+              { style: { fontSize: 13, fontWeight: 600, color: "var(--dsw-alias-label-primary)" } },
+              t("templateHelpTitle")
+            ),
+            h(
+              "p",
+              { style: { margin: 0, fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" } },
+              t("templateHelpBody")
+            ),
+            h(
+              "div",
+              { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+              h(
+                "button",
+                { type: "button", disabled, onClick: onOpenAgent, style: secondaryButtonStyle },
+                t("templateHelpAgent")
+              ),
+              h(
+                "button",
+                { type: "button", disabled, onClick: onLoadStarter, style: secondaryButtonStyle },
+                t("templateHelpStarter")
+              ),
+              h(
+                "button",
+                { type: "button", disabled, onClick: onCopyPrompt, style: secondaryButtonStyle },
+                t("templateHelpCopy")
+              )
+            ),
+            helpNote ? h(
+              "div",
+              { role: "status", style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } },
+              helpNote
+            ) : null,
+            h(
+              "details",
+              null,
+              h(
+                "summary",
+                { style: { cursor: "pointer", fontSize: 12, color: "var(--dsw-alias-label-secondary)" } },
+                t("templateHelpReference")
+              ),
+              h(
+                "div",
+                {
+                  style: {
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+                    gap: 16,
+                    marginTop: 8
+                  }
+                },
+                h(ReferenceTable, {
+                  title: t("templateHelpPlaceholders"),
+                  rows: PLACEHOLDER_DOCS.map((entry) => [`{{${entry.name}}}`, entry.summary])
+                }),
+                h(ReferenceTable, {
+                  title: t("templateHelpSections"),
+                  rows: SECTION_DOCS.map((entry) => [entry.name, entry.summary])
+                })
+              )
+            ),
+            h(
+              "div",
+              { style: { fontSize: 11, lineHeight: "16px", color: "var(--dsw-alias-label-secondary)" } },
+              t("templateHelpDocs")
+            )
+          ),
+          textField(["card", "template"], t("template"), t("templateHint"), { placeholder: "ticket" }),
+          h(
+            Field,
+            { label: t("templateInline"), hint: t("templateInlineHint") },
+            h("textarea", {
+              value: inlineTemplate,
+              disabled,
+              onChange: (event) => edit(["card", "templateInline"], event.target.value),
+              style: { ...textareaStyle, minHeight: 120, fontFamily: "ui-monospace, monospace", fontSize: 12 }
+            }),
+            templateStatus()
+          ),
+          h(
+            "div",
+            { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 } },
+            selectField(["card", "runningTemplate"], t("runningTemplate"), colorOptions),
+            selectField(["card", "successTemplate"], t("successTemplate"), colorOptions),
+            selectField(["card", "partialTemplate"], t("partialTemplate"), colorOptions),
+            selectField(["card", "failedTemplate"], t("failedTemplate"), colorOptions),
+            selectField(["card", "stoppedTemplate"], t("stoppedTemplate"), colorOptions)
+          ),
+          h(Toggle, {
+            label: t("toolsExpanded"),
+            checked: current(["card", "toolsExpanded"], false) === true,
+            disabled,
+            onChange: (next) => edit(["card", "toolsExpanded"], next)
+          }),
+          h(Toggle, {
+            label: t("thinkingExpanded"),
+            checked: current(["card", "thinkingExpanded"], false) === true,
+            disabled,
+            onChange: (next) => edit(["card", "thinkingExpanded"], next)
+          }),
+          h(
+            "div",
+            { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
+            numberField(["card", "thinkingMaxChars"], t("thinkingMaxChars")),
+            numberField(["card", "toolMaxChars"], t("toolMaxChars")),
+            numberField(["card", "updateIntervalMs"], t("updateIntervalMs"), t("updateIntervalHint"))
+          )
+        ) : null
+      )
+    ),
+    h(
+      TabPanel,
+      { tab: "interaction", active: activeTab, uid: tabUid },
+      h(
+        Section,
+        { title: t("interaction") },
+        h(Toggle, {
+          label: t("forwardApprovals"),
+          checked: current(["interaction", "forwardApprovals"], true) === true,
+          disabled,
+          onChange: (next) => edit(["interaction", "forwardApprovals"], next)
+        }),
+        h(Toggle, {
+          label: t("forwardQuestions"),
+          checked: current(["interaction", "forwardQuestions"], true) === true,
+          disabled,
+          onChange: (next) => edit(["interaction", "forwardQuestions"], next)
+        }),
+        numberField(["interaction", "answerTimeoutSec"], t("answerTimeoutSec"))
+      ),
+      h(
+        Section,
+        { title: t("attachments") },
+        h(Toggle, {
+          label: t("attachmentsEnabled"),
+          checked: current(["attachments", "enabled"], true) === true,
+          disabled,
+          onChange: (next) => edit(["attachments", "enabled"], next)
+        }),
+        h("p", { style: { margin: "0 0 12px", fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" } }, t("attachmentsHint")),
+        textField(["attachments", "directory"], t("attachmentsDirectory")),
+        numberField(["attachments", "maxBytes"], t("maxBytes"))
+      ),
+      h(
+        Section,
+        { title: t("reaction") },
+        h(Toggle, {
+          label: t("reactionEnabled"),
+          checked: current(["reaction", "enabled"], true) === true,
+          disabled,
+          onChange: (next) => edit(["reaction", "enabled"], next)
+        }),
+        h("p", { style: { margin: "0 0 12px", fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" } }, t("reactionHint")),
+        h(
+          "div",
+          { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 } },
+          textField(["reaction", "typing"], t("reactionTyping"), t("reactionTypingHint"), { placeholder: "Typing" }),
+          textField(["reaction", "done"], t("reactionDone"), t("reactionDoneHint"), { placeholder: "DONE" }),
+          textField(["reaction", "failed"], t("reactionFailed"), t("reactionFailedHint"), { placeholder: "PETRIFIED" })
         )
-      ) : null
-    ),
-    h(
-      Section,
-      { title: t("interaction") },
-      h(Toggle, {
-        label: t("forwardApprovals"),
-        checked: current(["interaction", "forwardApprovals"], true) === true,
-        disabled,
-        onChange: (next) => edit(["interaction", "forwardApprovals"], next)
-      }),
-      h(Toggle, {
-        label: t("forwardQuestions"),
-        checked: current(["interaction", "forwardQuestions"], true) === true,
-        disabled,
-        onChange: (next) => edit(["interaction", "forwardQuestions"], next)
-      }),
-      numberField(["interaction", "answerTimeoutSec"], t("answerTimeoutSec"))
-    ),
-    h(
-      Section,
-      { title: t("attachments") },
-      h(Toggle, {
-        label: t("attachmentsEnabled"),
-        checked: current(["attachments", "enabled"], true) === true,
-        disabled,
-        onChange: (next) => edit(["attachments", "enabled"], next)
-      }),
-      h("p", { style: { margin: "0 0 12px", fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" } }, t("attachmentsHint")),
-      textField(["attachments", "directory"], t("attachmentsDirectory")),
-      numberField(["attachments", "maxBytes"], t("maxBytes"))
+      )
     ),
     h(
       "div",
@@ -1056,6 +2906,17 @@ var index_default = {
   inject: ["slots", "configForms", "locale", "remote", "remote.session", "remote.agentPresets", "remote.settings"],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), "feishu-agent: settings dictionaries");
+    pluginActions.openAgentSession = (prompt) => {
+      try {
+        const service = typeof ctx.get === "function" ? ctx.get("uiWorkspace") : void 0;
+        const uiWorkspace = service ?? ctx.uiWorkspace;
+        if (!uiWorkspace || typeof uiWorkspace.startSession !== "function") return false;
+        uiWorkspace.startSession(void 0, { prompt, whenDraftExists: "append" });
+        return true;
+      } catch {
+        return false;
+      }
+    };
     const form = ctx.configForms.get(ENTRY_ID);
     const catalog = createCatalog({
       models: ctx.remote.session,

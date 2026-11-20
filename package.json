@@ -1,9 +1,26 @@
 {
   "name": "dsh-feishu-agent",
-  "version": "0.1.0",
-  "description": "Feishu (Lark) long-connection bridge for DeepSeek Harness: private chats and @-mentions start sessions, with live-updating CardKit progress cards, per-session workspace/model/thinking settings and customizable card templates.",
+  "version": "0.2.0",
+  "description": "Feishu (Lark) long-connection bridge for DeepSeek Harness: private chats and @-mentions start sessions, with live-updating CardKit progress cards, per-session workspace/model/thinking settings, customizable card templates, a live connection status and a one-click Feishu permission check in Settings.",
   "type": "module",
   "license": "MIT",
+  "author": "Bruce Zhang",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BruceZhang1993/dsh-feishu-agent.git"
+  },
+  "homepage": "https://github.com/BruceZhang1993/dsh-feishu-agent#readme",
+  "bugs": {
+    "url": "https://github.com/BruceZhang1993/dsh-feishu-agent/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "feishu",
+    "lark",
+    "plugin",
+    "cardkit"
+  ],
   "engines": {
     "node": ">=22"
   },
@@ -19,6 +36,7 @@
     "index.js",
     "client/client.js",
     "lib/**/*.js",
+    "tools/**/*.mjs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -28,7 +46,8 @@
   "scripts": {
     "build:client": "node client/build.mjs",
     "test": "node --test test/*.test.js",
-    "check": "node --check index.js && node --check client/client.js"
+    "check": "node --check index.js && node --check client/client.js",
+    "check:template": "node tools/check-card-template.mjs"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.76.0"

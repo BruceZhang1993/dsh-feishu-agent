@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   CardController,
   TurnView,
+  cacheHitLabel,
   formatDuration,
   formatTokens,
   parseResultBlock,
@@ -110,6 +111,80 @@ test('PTC sub-dispatches nest under their run_code parent', () => {
   assert.match(model.toolsMarkdown, /└ ✅ bash/);
 });
 
+test('the running card shows one current-operation line', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  // Nothing has happened yet: the turn is running, so it is thinking.
+  assert.equal(view.toModel(CARD_CONFIG).activityMarkdown, '💭 正在思考...');
+
+  view.applyStreamFrame({ type: 'chunk', chunk: { type: 'reasoning-delta', text: '先看日志' } });
+  assert.equal(view.toModel(CARD_CONFIG).activityMarkdown, '💭 正在思考...');
+
+  view.applyStreamFrame({ type: 'chunk', chunk: { type: 'text-delta', text: '答案是' } });
+  assert.equal(view.toModel(CARD_CONFIG).activityMarkdown, '✍️ 正在生成回复...');
+
+  // A tool call wins over the stream phase, and names what the call is for.
+  view.applyToolCall({
+    callId: 'c1',
+    name: 'bash',
+    arguments: JSON.stringify({ description: '搜索快照备份调用点', command: 'grep -rn backupSnapshot .' }),
+  });
+  assert.equal(view.toModel(CARD_CONFIG).activityMarkdown, '💻 **运行命令** · 搜索快照备份调用点');
+
+  // A settled turn has no current operation; the section disappears.
+  view.applyToolResult({ message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'ok' }] } });
+  view.finish({ kind: 'completed' });
+  assert.equal(view.toModel(CARD_CONFIG).activityMarkdown, '');
+});
+
+test('a PTC step keeps only the code description, never the inner command', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  view.applyToolCall({
+    callId: 'root',
+    name: 'run_code',
+    arguments: JSON.stringify({ description: '定位快照备份处的预落库', code: 'const x = 1;' }),
+  });
+  view.applyPtcStart({
+    rootCallId: 'root',
+    parentCallId: 'root',
+    subCallId: 'root:ptc:1',
+    name: 'bash',
+    arguments: { description: 'grep backupSnapshot', command: 'grep backupSnapshot .' },
+  });
+
+  const line = view.toModel(CARD_CONFIG).activityMarkdown;
+  assert.equal(line, '📦 **代码** · 定位快照备份处的预落库');
+  assert.equal(line.includes('grep'), false);
+
+  // The inner step settling changes nothing on the line.
+  view.applyPtcResult({ rootCallId: 'root', parentCallId: 'root', subCallId: 'root:ptc:1', isError: false });
+  assert.equal(view.toModel(CARD_CONFIG).activityMarkdown, '📦 **代码** · 定位快照备份处的预落库');
+});
+
+test('a command tool without a description shows its label, not its command', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  view.applyToolCall({
+    callId: 'c1',
+    name: 'bash',
+    arguments: JSON.stringify({ command: 'grep -rn backupSnapshot .' }),
+  });
+  assert.equal(view.toModel(CARD_CONFIG).activityMarkdown, '💻 **运行命令**');
+});
+
+test('the default card renders the current-operation line while running', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  const running = renderCard(view, defaultTemplate(), CARD_CONFIG);
+  const element = running.body.elements.find((entry) => entry.element_id === 'activity');
+  assert.equal(element.content, '💭 正在思考...');
+
+  view.applyToolCall({ callId: 'c1', name: 'edit', arguments: JSON.stringify({ file_path: '/tmp/a.js' }) });
+  const working = renderCard(view, defaultTemplate(), CARD_CONFIG);
+  assert.match(working.body.elements.find((entry) => entry.element_id === 'activity').content, /编辑文件/);
+
+  view.finish({ kind: 'completed' });
+  const finished = renderCard(view, defaultTemplate(), CARD_CONFIG);
+  assert.equal(finished.body.elements.some((entry) => entry.element_id === 'activity'), false);
+});
+
 test('reasoning streams into the collapsed panel, truncated to the tail', () => {
   const view = new TurnView({ sessionId: 's1', requestText: 'q' });
   view.applyStreamFrame({ type: 'chunk', chunk: { type: 'reasoning-delta', text: '第一步：先看日志' } });
@@ -133,6 +208,23 @@ test('turning the panels off removes them from the model', () => {
   const model = view.toModel(fakeConfig({ ...CARD_CONFIG, showTools: false, showThinking: false }));
   assert.equal(model.thinkingMarkdown, '');
   assert.equal(model.toolsMarkdown, '');
+});
+
+test('the conclusion folds code blocks unless the setting turns folding off', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  view.finalText = '结论\n```js\nconst a = 1;\n```';
+  view.finish({ kind: 'completed' });
+
+  const folded = renderCard(view, defaultTemplate(), CARD_CONFIG);
+  const panel = folded.body.elements.find((element) => element.element_id === 'result_code_1');
+  assert.equal(panel.tag, 'collapsible_panel');
+  assert.equal(panel.expanded, false);
+  assert.match(panel.header.title.content, /javascript/);
+
+  const inline = renderCard(view, defaultTemplate(), { ...CARD_CONFIG, foldCodeBlocks: { get: () => false } });
+  assert.equal(inline.body.elements.some((element) => element.tag === 'collapsible_panel'), false);
+  const result = inline.body.elements.find((element) => element.element_id === 'result');
+  assert.match(result.content, /```js/);
 });
 
 test('renderCard emits a 2.0 document under the size ceiling', () => {
@@ -188,8 +280,72 @@ test('duration and token formatting stay compact', () => {
   assert.equal(formatDuration(1000), '1s');
   assert.equal(formatDuration(63_000), '1m 3s');
   assert.equal(formatDuration(3_600_000), '1h 0m');
+  assert.equal(formatTokens(0), '0');
   assert.equal(formatTokens(999), '999');
-  assert.equal(formatTokens(12_345), '12k');
+  assert.equal(formatTokens(1234), '1.2k');
+  assert.equal(formatTokens(12_345), '12.3k');
+  assert.equal(formatTokens(121_145), '121k');
+  // A turn total can cross into millions, and rounding at the top of a unit
+  // must carry into the next one instead of printing 1000k.
+  assert.equal(formatTokens(999_499), '999k');
+  assert.equal(formatTokens(999_960), '1M');
+  assert.equal(formatTokens(3_242_428), '3.2M');
+});
+
+test('the cache hit rate never rounds a partial hit up to 100%', () => {
+  assert.equal(cacheHitLabel({ billedInputTokens: 0, cacheReadTokens: 0 }), null);
+  assert.equal(cacheHitLabel({ billedInputTokens: 1000, cacheReadTokens: 0 }), '缓存 0%');
+  assert.equal(cacheHitLabel({ billedInputTokens: 1000, cacheReadTokens: 960 }), '缓存 96%');
+  assert.equal(cacheHitLabel({ billedInputTokens: 10_000, cacheReadTokens: 9_999 }), '缓存 99.9%');
+  assert.equal(cacheHitLabel({ billedInputTokens: 10, cacheReadTokens: 10 }), '缓存 100%');
+});
+
+/** Fold one committed step with its provider usage. */
+function applyStep(view, step, usage) {
+  view.applySessionEvent({ type: 'step/start', data: { step } });
+  view.applySessionEvent({
+    type: 'assistant/message',
+    data: { step, message: { content: [] }, usage },
+  });
+}
+
+test('the footer accumulates token usage across every step of the turn', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  applyStep(view, 1, { inputTokens: 200, outputTokens: 50, cacheReadTokens: 4800, cacheWriteTokens: 0 });
+  applyStep(view, 2, { inputTokens: 100, outputTokens: 40, cacheReadTokens: 2400, cacheWriteTokens: 0 });
+
+  const facts = view.footerFacts();
+  assert.equal(facts.tokensLabel, '↑7.5k ↓90 tok');
+  assert.equal(facts.cacheLabel, '缓存 96%');
+  assert.equal(view.turnUsage().totalTokens, 7590);
+});
+
+test('the committed usage replaces the streamed sample instead of double counting', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  view.applySessionEvent({ type: 'step/start', data: { step: 1 } });
+  view.applyStreamFrame({
+    type: 'chunk',
+    chunk: { type: 'usage', usage: { inputTokens: 1000, outputTokens: 100 } },
+  });
+  assert.equal(view.footerFacts().tokensLabel, '↑1k ↓100 tok');
+
+  view.applySessionEvent({
+    type: 'assistant/message',
+    data: { step: 1, message: { content: [] }, usage: { inputTokens: 1000, outputTokens: 120 } },
+  });
+  assert.equal(view.footerFacts().tokensLabel, '↑1k ↓120 tok');
+});
+
+test('a retried step stays billed alongside the attempt it replaced', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  applyStep(view, 1, { inputTokens: 500, outputTokens: 10 });
+  view.applySessionEvent({ type: 'llm/retry-started', data: { step: 1 } });
+  view.applySessionEvent({
+    type: 'assistant/message',
+    data: { step: 1, message: { content: [] }, usage: { inputTokens: 500, outputTokens: 20 } },
+  });
+
+  assert.equal(view.footerFacts().tokensLabel, '↑1k ↓30 tok');
 });
 
 test('shortId keeps the tail of a session id', () => {

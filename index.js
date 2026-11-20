@@ -20,12 +20,22 @@
  * @module dsh-feishu-agent
  */
 
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
 import { Config, resolveSecret } from './lib/config.js';
 import { FeishuClient } from './lib/feishu/index.js';
+import { ApiError, mountApi } from './lib/http-api.js';
+import {
+  applyErrorOutcome,
+  consoleBaseUrl,
+  evaluateScopes,
+  feishuErrorDetails,
+  maskAppId,
+  requirementsFor,
+} from './lib/permissions.js';
 import { shortId } from './lib/card/renderer.js';
 import { ConversationManager } from './lib/session/manager.js';
 import { SessionRegistry, checkAccess, conversationKeyFor } from './lib/session/registry.js';
@@ -42,6 +52,44 @@ export const provide = ['feishuAgent'];
 
 /** Prompt section name carrying the plugin's reply conventions. */
 const PROMPT_SECTION = 'feishu-agent';
+
+/** Package version, reported by the Settings status card. */
+const VERSION = (() => {
+  try {
+    return String(JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version ?? '');
+  } catch {
+    return '';
+  }
+})();
+
+/**
+ * Feishu caps `scope.apply` at ten requests per app version and tenant; an
+ * identical pending set is therefore not re-requested within this window.
+ */
+const APPLY_COOLDOWN_MS = 5 * 60 * 1000;
+
+/**
+ * Defaults for the reaction block, applied by the Host rather than only by the
+ * schema.
+ *
+ * The manager reads `reaction.*` through `.get()`, so a deployment that
+ * predates the block (an older stored config, a test double) would otherwise
+ * get `undefined` and silently lose the marks. Filling the gaps here keeps the
+ * schema the single source of truth for the *values* while making their absence
+ * harmless.
+ *
+ * @param {object} config - live config refs.
+ * @returns {object} a config whose `reaction` group always answers.
+ */
+function withReactionDefaults(config) {
+  const fallback = { enabled: true, typing: 'Typing', done: 'DONE', failed: 'PETRIFIED' };
+  const reaction = {};
+  for (const [key, value] of Object.entries(fallback)) {
+    const ref = config?.reaction?.[key];
+    reaction[key] = typeof ref?.get === 'function' ? ref : { get: () => value };
+  }
+  return { ...config, reaction };
+}
 
 /**
  * Mount the plugin.
@@ -80,6 +128,17 @@ export function apply(ctx, config) {
   let liveCredentials = '';
   let disposed = false;
   let idleTimer = null;
+  /** Last connection failure, so Settings can explain why the bridge is down. */
+  let lastStartError = '';
+  /** Most recent authorization request: { signature, at }, for the cooldown. */
+  let lastApply = null;
+  /**
+   * Monotonic connection-attempt id. A superseded attempt may finish after its
+   * replacement started; the guard keeps it from touching live state.
+   */
+  let startGeneration = 0;
+  /** Credentials the pending attempt is using, so a settings event can leave it alone. */
+  let pendingCredentials = '';
 
   /**
    * Resolve a configured secret, consulting the credentials store when the
@@ -150,68 +209,130 @@ export function apply(ctx, config) {
   const start = async () => {
     if (disposed) return;
     if (connectPromise) return connectPromise;
+    const generation = ++startGeneration;
     connectPromise = (async () => {
-      const appId = credentialResolver(config.connection.appId.get());
-      const appSecret = credentialResolver(config.connection.appSecret.get());
-      if (!appId || !appSecret) {
-        log(
-          'warn',
-          'feishu-agent: missing appId/appSecret — set them in Settings → Feishu, or export FEISHU_APP_ID / FEISHU_APP_SECRET. The bridge stays disconnected.',
-        );
-        return;
+      try {
+        const appId = credentialResolver(config.connection.appId.get());
+        const appSecret = credentialResolver(config.connection.appSecret.get());
+        const wanted = appId && appSecret ? `${appId}\u0000${appSecret}` : '';
+        pendingCredentials = wanted;
+        lastStartError = '';
+        if (!wanted) {
+          log(
+            'warn',
+            'feishu-agent: missing appId/appSecret — set them in Settings → Feishu, or export FEISHU_APP_ID / FEISHU_APP_SECRET. The bridge stays disconnected.',
+          );
+          return;
+        }
+
+        // A previous attempt may have built the session layer and then failed at
+        // the socket; reuse it rather than double-subscribing.
+        if (!conversations) {
+          await mkdir(storeDir, { recursive: true });
+          registry = new SessionRegistry({ directory: storeDir, warn });
+          await registry.load();
+          if (generation !== startGeneration) return;
+
+          conversations = new ConversationManager({
+            ctx,
+            config: withReactionDefaults(config),
+            registry,
+            storeDir,
+            log,
+            warn,
+            replyConvention,
+          });
+          await conversations.load();
+          if (generation !== startGeneration) return;
+
+          approvals = new ApprovalBridge({
+            ctx,
+            config,
+            registry,
+            send: (chatId, card) => sendCardTo(chatId, card),
+            log,
+            warn,
+          });
+          approvals.mount();
+          conversations.attachApprovals(approvals);
+        }
+
+        await feishu?.dispose();
+        if (generation !== startGeneration) return;
+
+        const client = new FeishuClient({
+          appId,
+          appSecret,
+          domain: config.connection.domain.get(),
+          logLevel: config.connection.logLevel.get(),
+          log: (level, message) => log(level, message),
+        });
+        feishu = client;
+        client.on('message', (event) => {
+          void handleInbound(event).catch((error) => {
+            log('error', `feishu-agent: inbound failed: ${error?.message ?? error}`);
+          });
+        });
+        client.on('cardAction', (event) => {
+          void approvals?.handleCallback(event).catch((error) => {
+            log('warn', `feishu-agent: card callback failed: ${error?.message ?? error}`);
+          });
+        });
+        conversations.attachFeishu(client);
+
+        await client.connect();
+        if (generation !== startGeneration) {
+          // Superseded while the handshake was in flight: drop this socket and
+          // leave the replacement alone.
+          await client.dispose();
+          return;
+        }
+        liveCredentials = wanted;
+        lastStartError = '';
+        startIdleSweeper();
+        await writeStatus({ connectedAt: Date.now(), phase: 'connected', detail: 'long connection ready' });
+        log('info', `feishu-agent: connected (${registry.size} stored conversation(s))`);
+      } catch (error) {
+        if (generation !== startGeneration) return;
+        throw error;
       }
-
-      // A previous attempt may have built the session layer and then failed at
-      // the socket; reuse it rather than double-subscribing.
-      if (!conversations) {
-        await mkdir(storeDir, { recursive: true });
-        registry = new SessionRegistry({ directory: storeDir, warn });
-        await registry.load();
-
-        conversations = new ConversationManager({ ctx, config, registry, storeDir, log, warn, replyConvention });
-        await conversations.load();
-
-        approvals = new ApprovalBridge({
-          ctx,
-          config,
-          registry,
-          send: (chatId, card) => sendCardTo(chatId, card),
-          log,
-          warn,
-        });
-        approvals.mount();
-        conversations.attachApprovals(approvals);
-      }
-
-      await feishu?.dispose();
-      feishu = new FeishuClient({
-        appId,
-        appSecret,
-        domain: config.connection.domain.get(),
-        logLevel: config.connection.logLevel.get(),
-        log: (level, message) => log(level, message),
-      });
-      feishu.on('message', (event) => {
-        void handleInbound(event).catch((error) => {
-          log('error', `feishu-agent: inbound failed: ${error?.message ?? error}`);
-        });
-      });
-      feishu.on('cardAction', (event) => {
-        void approvals?.handleCallback(event).catch((error) => {
-          log('warn', `feishu-agent: card callback failed: ${error?.message ?? error}`);
-        });
-      });
-      conversations.attachFeishu(feishu);
-
-      await feishu.connect();
-      liveCredentials = `${appId}\u0000${appSecret}`;
-      startIdleSweeper();
-      await writeStatus({ connectedAt: Date.now() });
-      log('info', `feishu-agent: connected (${registry.size} stored conversation(s))`);
     })().finally(() => {
-      connectPromise = null;
+      if (generation === startGeneration) {
+        connectPromise = null;
+        pendingCredentials = '';
+      }
     });
     return connectPromise;
+  };
+
+  /**
+   * Tear down the current connection and start a fresh attempt.
+   *
+   * An in-flight attempt is orphaned rather than awaited: the SDK can hold a
+   * handshake open indefinitely, and waiting for it is exactly how the bridge
+   * used to get stuck reporting "connecting" with no way to retry.
+   *
+   * @returns {Promise<void>} settles after the new attempt has been kicked off.
+   */
+  const restartConnection = async () => {
+    startGeneration += 1;
+    connectPromise = null;
+    pendingCredentials = '';
+    lastStartError = '';
+    const previous = feishu;
+    feishu = null;
+    try {
+      await previous?.dispose();
+    } catch {
+      /* a broken socket must not block the retry */
+    }
+    liveCredentials = '';
+    void start().catch((error) => {
+      if (disposed) return;
+      lastStartError = error?.message ?? String(error);
+      log('error', `feishu-agent: connection attempt failed: ${lastStartError}`);
+      void writeStatus({ phase: 'error', detail: lastStartError });
+    });
   };
 
   /** Sweep idle conversations on a coarse timer. */
@@ -234,7 +355,235 @@ export function apply(ctx, config) {
     idleTimer.unref?.();
   };
 
+  // ── settings status and permission self-check ───────────────────────────
+  //
+  // The Settings page is a browser plugin: it cannot read Host services through
+  // Cordis, so everything it shows travels over a same-origin HTTP route mounted
+  // below. These helpers compose the live snapshot and run the two Feishu
+  // permission endpoints; nothing here starts or reopens the long connection.
+
+  /**
+   * Resolve the credentials currently configured, unmasked.
+   * @returns {{ appId: string, appSecret: string, domain: 'feishu'|'lark' }} resolved values.
+   */
+  const currentCredentials = () => ({
+    appId: credentialResolver(config.connection.appId.get()),
+    appSecret: credentialResolver(config.connection.appSecret.get()),
+    domain: config.connection.domain.get(),
+  });
+
+  /**
+   * Feature flags that decide which optional permissions are required.
+   * @returns {{ requireMentionInGroup: boolean, attachmentsEnabled: boolean, quotedContext: boolean }} flags.
+   */
+  const featureFlags = () => ({
+    requireMentionInGroup: config.access.requireMentionInGroup.get() !== false,
+    attachmentsEnabled: config.attachments.enabled.get() !== false,
+    quotedContext: config.session.context.quoted.get() !== false,
+    reactions: config.reaction?.enabled?.get?.() !== false,
+  });
+
+  /**
+   * A client for API calls that do not need the long connection.
+   *
+   * Permission checks only use tenant-token REST calls, so they work while the
+   * socket is still connecting and must never disturb the connected client.
+   *
+   * @param {{ appId: string, appSecret: string, domain: 'feishu'|'lark' }} credentials - app credentials.
+   * @returns {FeishuClient} an unconnected client.
+   */
+  const makeApiClient = (credentials) => new FeishuClient({
+    appId: credentials.appId,
+    appSecret: credentials.appSecret,
+    domain: credentials.domain,
+    logLevel: config.connection.logLevel.get(),
+    log: (level, message) => log(level, message),
+  });
+
+  /**
+   * The Settings connection snapshot.
+   * @returns {object} JSON-serializable bridge facts.
+   */
+  const bridgeStatus = () => {
+    const credentials = currentCredentials();
+    const configured = Boolean(credentials.appId && credentials.appSecret);
+    const live = feishu?.status ?? null;
+    let phase = 'disconnected';
+    if (!configured) phase = 'unconfigured';
+    else if (live?.connected === true) phase = 'connected';
+    else if (live?.detail === 'reconnecting') phase = 'reconnecting';
+    else if (connectPromise) phase = 'connecting';
+    else if (lastStartError) phase = 'error';
+    let detail = live?.detail ?? '';
+    if (!configured) detail = 'App ID / App Secret are not configured';
+    else if (phase === 'error') detail = lastStartError;
+    else if (phase === 'connecting') detail = 'connecting';
+    else if (phase === 'disconnected') detail = live?.detail || 'not connected';
+    return {
+      phase,
+      connected: phase === 'connected',
+      configured,
+      detail,
+      appId: configured ? maskAppId(credentials.appId) : '',
+      domain: credentials.domain,
+      botName: feishu?.botName ?? '',
+      botOpenId: feishu?.botOpenId ?? '',
+      connectedAt: live?.connectedAt ?? null,
+      lastEventAt: live?.lastEventAt ?? null,
+      conversations: registry?.size ?? 0,
+      consoleBase: configured ? consoleBaseUrl(credentials.domain, credentials.appId) : '',
+      version: VERSION,
+      checkedAt: Date.now(),
+    };
+  };
+
+  /**
+   * Build the API client for one permission operation.
+   * @returns {{ credentials: object, client: FeishuClient }} resolved context.
+   */
+  const permissionContext = () => {
+    const credentials = currentCredentials();
+    if (!credentials.appId || !credentials.appSecret) {
+      throw new ApiError(400, 'not-configured', 'App ID and App Secret are not configured');
+    }
+    return { credentials, client: makeApiClient(credentials) };
+  };
+
+  /**
+   * Read the tenant's scope grants and compare them with the configured features.
+   * @param {FeishuClient} client - API client.
+   * @param {object} credentials - app credentials.
+   * @returns {Promise<object>} the check result.
+   */
+  const readScopes = async (client, credentials) => {
+    let listed;
+    try {
+      listed = await client.listScopes();
+    } catch (error) {
+      const details = feishuErrorDetails(error);
+      throw new ApiError(502, 'feishu-error', details.message, {
+        feishuCode: details.code,
+        logId: details.logId,
+        helps: details.helps,
+      });
+    }
+    return {
+      ...evaluateScopes(listed, requirementsFor(featureFlags())),
+      consoleBase: consoleBaseUrl(credentials.domain, credentials.appId),
+    };
+  };
+
+  /**
+   * Check whether every needed Feishu scope is granted.
+   * @returns {Promise<object>} the check result.
+   */
+  const checkPermissions = async () => {
+    const { credentials, client } = permissionContext();
+    return readScopes(client, credentials);
+  };
+
+  /**
+   * Ask the tenant administrator for the scopes that are still pending.
+   *
+   * Feishu applies for every unauthorized scope of the app at once and caps that
+   * at ten requests per app version, so an identical pending set is not
+   * re-requested within the cooldown window.
+   *
+   * @returns {Promise<object>} the apply outcome with a fresh check attached.
+   */
+  const applyPermissions = async () => {
+    const { credentials, client } = permissionContext();
+    const before = await readScopes(client, credentials);
+    if (before.complete) {
+      return { applied: false, code: 'already-complete', appliedAt: null, message: '', check: before };
+    }
+    if (!before.canApply) {
+      return { applied: false, code: 'not-applicable', appliedAt: null, message: '', check: before };
+    }
+    const signature = before.pendingScopes.join('\u0000');
+    const now = Date.now();
+    if (lastApply && lastApply.signature === signature && now - lastApply.at < APPLY_COOLDOWN_MS) {
+      return { applied: false, code: 'cooldown', appliedAt: lastApply.at, message: '', check: before };
+    }
+    try {
+      await client.applyScopes();
+    } catch (error) {
+      const outcome = applyErrorOutcome(error);
+      if (!outcome.handled) {
+        throw new ApiError(502, 'apply-failed', outcome.message, {
+          feishuCode: outcome.details.code,
+          logId: outcome.details.logId,
+          helps: outcome.details.helps,
+        });
+      }
+      lastApply = { signature, at: now };
+      // "Nothing left to authorize" is a race: re-read so the page can show the
+      // grant that just landed instead of the stale pending list.
+      const check = outcome.code === 'no-pending' ? await readScopes(client, credentials) : before;
+      return { applied: false, code: outcome.code, appliedAt: now, message: outcome.message, check };
+    }
+    lastApply = { signature, at: now };
+    let check = before;
+    try {
+      check = await readScopes(client, credentials);
+    } catch {
+      /* the request was accepted; a failed re-read must not hide that */
+    }
+    return { applied: true, code: 'applied', appliedAt: now, message: '', check };
+  };
+
+  /**
+   * Reopen the long connection after a failure.
+   * @returns {Promise<{ accepted: boolean, status: object }>} whether a new attempt started.
+   */
+  const reconnectBridge = async () => {
+    const credentials = currentCredentials();
+    if (!credentials.appId || !credentials.appSecret) {
+      throw new ApiError(400, 'not-configured', 'App ID and App Secret are not configured');
+    }
+    // Force a fresh attempt even when one is still in flight: a stuck handshake
+    // has no timeout of its own, so waiting for it would make this button dead.
+    await restartConnection();
+    return { accepted: true, status: bridgeStatus() };
+  };
+
   // ── inbound ─────────────────────────────────────────────────────────────
+
+  /**
+   * Expand one merged-forward message into the conversation it carries.
+   *
+   * Feishu delivers a forward as a message whose body is the literal string
+   * "Merged and Forwarded Message" and keeps the forwarded messages behind a
+   * message read. Reading it back is not optional: without it the user's
+   * forward reaches the bridge as an empty message and is answered with
+   * "这条消息里没有可处理的文字", which is the one thing they did not ask about.
+   *
+   * @param {object} event - inbound merge_forward event.
+   * @returns {Promise<{ text: string, detail: string }>} the rendered record, or why it could not be read.
+   */
+  const readForwarded = async (event) => {
+    // An older wiring (or a test double) may not expose the read at all; that is
+    // the same situation as a rejected call, not a reason to throw.
+    if (typeof feishu?.getMessage !== 'function') return { text: '', detail: '飞书连接尚未就绪，这条转发记录暂时读不出来。' };
+    try {
+      // The limit is read live, so raising it applies to the next forward; an
+      // older stored config without the field falls back to the read default.
+      const message = await feishu.getMessage(event.messageId, {
+        forwardMaxChars: config.session.context?.forwardMaxChars?.get?.(),
+      });
+      if (!message) return { text: '', detail: '' };
+      if (message.deleted === true) return { text: '', detail: '这条转发记录已被撤回。' };
+      const text = String(message.text ?? '').trim();
+      if (text) return { text, detail: '' };
+      return { text: '', detail: '这条转发记录里没有可读的文字。' };
+    } catch (error) {
+      log('debug', `feishu-agent: cannot read forwarded message ${event.messageId} (${error?.message ?? error})`);
+      return {
+        text: '',
+        detail: '读取转发记录需要飞书权限 im:message:readonly；未授权时无法展开。也可以改用截图或文字直接发送。',
+      };
+    }
+  };
 
   /**
    * Handle one normalized inbound message end to end.
@@ -258,17 +607,6 @@ export function apply(ctx, config) {
     // turning the bot into a chat listener.
     if (event.chatType === 'group' && config.access.requireMentionInGroup.get() && !event.mentionedBot) return;
 
-    // Learn the bot identity from the first mention so later events can be
-    // matched without an extra API call.
-    if (event.mentions?.length && !feishu.botOpenId) {
-      const botMention = event.mentions.find((mention) => mention?.id?.open_id ?? mention?.id?.user_id);
-      if (botMention) {
-        feishu.botOpenId = String(botMention.id.open_id ?? botMention.id.user_id);
-        feishu.botName = String(botMention.name ?? '');
-        debug('feishu-agent: learned bot open_id=%s', feishu.botOpenId);
-      }
-    }
-
     const verdict = checkAccess(access, event);
     if (!verdict.allowed) {
       log('info', `feishu-agent: rejected ${event.chatId} sender=${event.senderOpenId} (${verdict.reason})`);
@@ -282,6 +620,20 @@ export function apply(ctx, config) {
     const command = parseCommand(text);
     if (command) {
       await runCommand(event, conversation, command);
+      return;
+    }
+
+    // A merged forward is not an empty message: Feishu hands the event only the
+    // placeholder string and keeps every forwarded message behind a read. It is
+    // handled before the attachment branch because it is text the user meant to
+    // send, not a file to save.
+    if (event.messageType === 'merge_forward') {
+      const forwarded = await readForwarded(event);
+      if (forwarded.text) {
+        await conversations.dispatchTask(event, conversation, forwarded.text);
+        return;
+      }
+      await sendText(event, `⚠️ 这条转发的聊天记录没读出来。${forwarded.detail ? `\n${forwarded.detail}` : ''}`);
       return;
     }
 
@@ -478,7 +830,12 @@ export function apply(ctx, config) {
   // Connecting in `apply` would race the settings page writing credentials.
   ctx.effect(() => {
     void start().catch((error) => {
-      log('error', `feishu-agent: start failed: ${error?.message ?? error}`);
+      // Teardown disposes the socket, which rejects a pending handshake on
+      // purpose; a shutting-down plugin must not record that as a failure.
+      if (disposed) return;
+      lastStartError = error?.message ?? String(error);
+      log('error', `feishu-agent: start failed: ${lastStartError}`);
+      void writeStatus({ phase: 'error', detail: lastStartError });
     });
     return async () => {
       disposed = true;
@@ -517,15 +874,19 @@ export function apply(ctx, config) {
           return;
         }
         const wanted = `${appId}\u0000${appSecret}`;
+        // The settings service emits this event on the first describe after
+        // activation as well, with no credential change behind it. Tearing down
+        // an attempt that is already connecting with these credentials is what
+        // stranded the bridge in "connecting" forever, so leave it alone.
+        if (connectPromise) {
+          if (wanted === pendingCredentials) return;
+          log('info', 'feishu-agent: credentials changed while connecting; restarting the long connection');
+          void restartConnection();
+          return;
+        }
         if (wanted === liveCredentials && feishu?.status.connected === true) return;
         log('info', 'feishu-agent: credentials changed; reopening the long connection');
-        void (async () => {
-          await feishu?.dispose();
-          liveCredentials = '';
-          await start().catch((error) => {
-            log('error', `feishu-agent: reconnect failed: ${error?.message ?? error}`);
-          });
-        })();
+        void restartConnection();
       };
       return settingsCtx.on('settings/document-updated', onUpdate);
     }, 'feishu-agent: reconnect on settings change');
@@ -537,12 +898,27 @@ export function apply(ctx, config) {
   // session — including the ones in the browser UI — to end replies with a card
   // block that only Feishu renders.
 
+  // Settings page transport: one same-origin prefix route served by the web
+  // host that renders the GUI. This is how the connection snapshot and the
+  // permission check travel to the browser half; the route lives for exactly as
+  // long as the plugin's fiber.
+  mountApi(ctx, {
+    status: bridgeStatus,
+    check: checkPermissions,
+    apply: applyPermissions,
+    reconnect: reconnectBridge,
+    log,
+  });
+
   // Publish the bridge as a service so other plugins can reach it. `provide`
   // registers the slot on this fiber; `ctx.set` alone only overwrites a slot
   // that some fiber already registered.
   const bridgeApi = {
     connect: start,
-    status: () => feishu?.status ?? { connected: false, detail: 'not started' },
+    status: bridgeStatus,
+    reconnect: reconnectBridge,
+    checkPermissions,
+    applyPermissions,
     conversations: () => conversations,
     registry: () => registry,
   };

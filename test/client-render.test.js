@@ -64,8 +64,14 @@ function snapshotStore(initial) {
 /** A fake client context that records slot registrations. */
 function fakeContext({ form, catalog, strings, selected = {} }) {
   const registrations = [];
+  // The bundle registers its two label maps under the page namespace; keep them
+  // so tests can assert the real strings, not just the keys the page renders.
+  const dictionaries = {};
   const locale = {
-    register: () => () => {},
+    register(namespace, dicts) {
+      dictionaries[namespace] = dicts;
+      return () => {};
+    },
     resolveText: (text) => text.zh ?? text.en ?? '',
     getLocale: () => ({ active: 'zh' }),
   };
@@ -139,7 +145,7 @@ function fakeContext({ form, catalog, strings, selected = {} }) {
   void catalog;
   void strings;
   void selected;
-  return { ctx, registrations };
+  return { ctx, registrations, dictionaries };
 }
 
 /** Build the form snapshot the page reads. */
@@ -165,6 +171,7 @@ function defaultValues() {
     card: {
       showTools: true,
       showThinking: true,
+      foldCodeBlocks: true,
       toolsExpanded: false,
       thinkingExpanded: false,
       thinkingMaxChars: 1200,
@@ -181,6 +188,7 @@ function defaultValues() {
     },
     interaction: { forwardApprovals: true, forwardQuestions: true, answerTimeoutSec: 300 },
     attachments: { enabled: true, directory: '.feishu-inbox', maxBytes: 20971520 },
+    reaction: { enabled: true, typing: 'Typing', done: 'DONE', failed: 'PETRIFIED' },
   };
 }
 
@@ -191,6 +199,37 @@ function makeTranslate(bundle) {
   void bundle;
   return (key) => key;
 }
+
+test('the card tab offers the template-authoring aids before advanced is opened', async () => {
+  const plugin = await loadClientPlugin();
+  const form = snapshotStore(formSnapshot(defaultValues()));
+  const catalog = snapshotStore({ status: 'ready', models: null, presets: null, error: null });
+  const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
+  plugin.apply(ctx);
+  const section = registrations.find((entry) => entry.options.name === 'settings.section');
+  const inject = section.options.inject();
+  await inject.loadCatalog();
+
+  const html = renderToStaticMarkup(
+    createElement(section.component, {
+      t: (key) => key,
+      configForm: inject.configForm,
+      catalogStore: inject.catalogStore,
+      peekConfig: inject.peekConfig,
+      peekCatalog: inject.peekCatalog,
+      loadCatalog: inject.loadCatalog,
+      mutate: inject.mutate,
+    }),
+  );
+
+  // Inside the card tab the guidance entry point must be visible without
+  // opening the advanced pane: the raw JSON editor is the hard part.
+  assert.match(html, /templateHelpTeaser/);
+  assert.match(html, /templateHelpAgent/);
+  // The editor itself stays behind the toggle.
+  assert.doesNotMatch(html, /templateHelpReference/);
+  assert.doesNotMatch(html, /templateInlineHint/);
+});
 
 test('the settings section renders real selectors for model, effort and preset', async () => {
   const plugin = await loadClientPlugin();
@@ -452,3 +491,241 @@ test('the Feishu-only prompt has its own section and binds to a text area', asyn
   assert.match(html, /agentPromptSection/);
   assert.match(html, /<textarea[^>]*>调用工具前先确认参数。/);
 });
+
+/**
+ * Render the settings section with one form snapshot.
+ *
+ * @param {object} [values] - form values; defaults to the Host config shape.
+ * @returns {Promise<string>} static HTML of the section.
+ */
+async function renderSettingsSection(values) {
+  const plugin = await loadClientPlugin();
+  const form = snapshotStore(formSnapshot(values ?? defaultValues()));
+  const catalog = snapshotStore({ status: 'ready', models: null, presets: null, error: null });
+  const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
+  plugin.apply(ctx);
+  const section = registrations.find((entry) => entry.options.name === 'settings.section');
+  const inject = section.options.inject();
+  await inject.loadCatalog();
+  return renderToStaticMarkup(
+    createElement(section.component, {
+      t: (key) => key,
+      configForm: inject.configForm,
+      catalogStore: inject.catalogStore,
+      peekConfig: inject.peekConfig,
+      peekCatalog: inject.peekCatalog,
+      loadCatalog: inject.loadCatalog,
+      mutate: inject.mutate,
+    }),
+  );
+}
+
+test('the connection section shows the bridge status card above the credentials', async () => {
+  const html = await renderSettingsSection();
+
+  // On the default (connection) tab, not tucked into the advanced pane, with
+  // the stable hook the live page and tests address it by.
+  assert.match(html, /data-feishu-bridge-status="unknown"/);
+  for (const key of [
+    'statusLabel',
+    'statusAppId',
+    'statusDomain',
+    'statusLastEvent',
+    'statusConversations',
+    'statusVersion',
+    'statusRefresh',
+    'statusReconnect',
+  ]) {
+    assert.match(html, new RegExp(key), `the status card renders ${key}`);
+  }
+  // No event has arrived yet, so the card says exactly that.
+  assert.match(html, /statusNever/);
+  // The state is read before the credential fields, which is the point of the
+  // card: an operator sees whether the bridge runs before editing secrets.
+  assert.ok(
+    html.indexOf('data-feishu-bridge-status') < html.indexOf('>appId<'),
+    'the status card sits above the app id field',
+  );
+});
+
+test('the status card masks the app id it falls back to before any API answer', async () => {
+  const values = defaultValues();
+  values.connection.appId = 'cli_9b1deb4d3b7d4bad9bdd2b0d7b3dcb6d';
+  const html = await renderSettingsSection(values);
+
+  // The fallback comes from the form, masked through lib/permissions.js.
+  assert.match(html, /cli_9b1de…cb6d/);
+});
+
+test('the permissions section follows the connection section with the effective scopes', async () => {
+  const html = await renderSettingsSection();
+
+  assert.match(html, /data-feishu-permissions="idle"/);
+  assert.match(html, /permissionsTitle/);
+  assert.match(html, /permissionsIntro/);
+  assert.match(html, /permissionsCheck/);
+  // One localised label per effective requirement.
+  for (const key of [
+    'scopeMessageSend',
+    'scopeMessageReceiveP2p',
+    'scopeMessageReceiveGroupAt',
+    'scopeChatRead',
+    'scopeCardWrite',
+    'scopeResourceDownload',
+  ]) {
+    assert.match(html, new RegExp(key), `the permission panel renders ${key}`);
+  }
+  // Required and optional badges are shown next to the labels.
+  assert.match(html, /permissionsRequiredBadge/);
+  assert.match(html, /permissionsOptionalBadge/);
+  // Before the first check no row claims a state.
+  assert.match(html, /data-feishu-scope-status="unknown"/);
+  assert.doesNotMatch(html, /data-feishu-scope-status="granted"/);
+  // Group-wide reception is only required when mention-only mode is off.
+  assert.doesNotMatch(html, /scopeMessageReceiveGroupAll/);
+  // The panel sits after the connection section.
+  assert.ok(
+    html.indexOf('data-feishu-bridge-status') < html.indexOf('data-feishu-permissions'),
+    'the permissions panel follows the connection section',
+  );
+});
+
+test('the permission rows follow the form feature flags', async () => {
+  const values = defaultValues();
+  values.access.requireMentionInGroup = false;
+  values.attachments.enabled = false;
+  const html = await renderSettingsSection(values);
+
+  // Turning off "only react to @-mentions" adds the group-wide read scope...
+  assert.match(html, /scopeMessageReceiveGroupAll/);
+  assert.match(html, /scopeMessageReceiveGroupAt/);
+  // ...and disabling attachments drops the optional resource-download scope.
+  assert.doesNotMatch(html, /scopeResourceDownload/);
+});
+
+test('the reaction section exposes the three emoji_type fields after attachments', async () => {
+  const html = await renderSettingsSection();
+
+  // The section sits with the other behaviour sections, after inbound attachments
+  // and before the save button: reactions are a per-turn behaviour, not a card
+  // look-and-feel option, so they must not be hidden behind "advanced".
+  assert.match(html, />reaction</, 'the reaction section title renders');
+  assert.ok(
+    html.indexOf('>attachments<') < html.indexOf('>reaction<'),
+    'the reaction section follows the attachments section',
+  );
+  assert.ok(html.indexOf('>reaction<') < html.indexOf('>save<'), 'the reaction section precedes the save button');
+
+  for (const key of [
+    'reactionEnabled',
+    'reactionHint',
+    'reactionTyping',
+    'reactionTypingHint',
+    'reactionDone',
+    'reactionDoneHint',
+    'reactionFailed',
+    'reactionFailedHint',
+  ]) {
+    assert.match(html, new RegExp(key), `the reaction section renders ${key}`);
+  }
+
+  // The Host defaults are shown in the inputs, with the identifiers as
+  // placeholders so an empty draft still suggests a valid value.
+  assert.match(html, /<input[^>]*type="text"[^>]*value="Typing"/);
+  assert.match(html, /<input[^>]*type="text"[^>]*value="DONE"/);
+  assert.match(html, /<input[^>]*type="text"[^>]*value="PETRIFIED"/);
+  assert.match(html, /placeholder="Typing"/);
+  assert.match(html, /placeholder="DONE"/);
+  assert.match(html, /placeholder="PETRIFIED"/);
+});
+
+test('the reaction section binds the toggle and the three text fields to the draft', async () => {
+  const values = defaultValues();
+  values.reaction = { enabled: false, typing: 'CheckMark', done: 'THUMBSUP', failed: 'SAD' };
+  const html = await renderSettingsSection(values);
+
+  // The stored identifiers reach the inputs verbatim, not just their defaults.
+  assert.match(html, /<input[^>]*type="text"[^>]*value="CheckMark"/);
+  assert.match(html, /<input[^>]*type="text"[^>]*value="THUMBSUP"/);
+  assert.match(html, /<input[^>]*type="text"[^>]*value="SAD"/);
+  assert.doesNotMatch(html, /<input[^>]*type="text"[^>]*value="PETRIFIED"/, 'the stored failure mark replaces the default');
+
+  // One fewer checked box when reaction.enabled is off; every other toggle keeps
+  // its own state, so the switch is bound to reaction.enabled alone.
+  const checked = (markup) => (markup.match(/checked=""/g) ?? []).length;
+  const enabledHtml = await renderSettingsSection();
+  assert.equal(checked(html), checked(enabledHtml) - 1);
+});
+
+test('the reaction labels exist in both languages and name the emoji_type contract', async () => {
+  const plugin = await loadClientPlugin();
+  const form = snapshotStore(formSnapshot(defaultValues()));
+  const { ctx, dictionaries } = fakeContext({ form, catalog: null, strings: {} });
+  plugin.apply(ctx);
+
+  const { en, zh } = dictionaries['settings.feishu-agent'];
+  for (const [language, dict] of [['en', en], ['zh', zh]]) {
+    for (const key of [
+      'reaction',
+      'reactionEnabled',
+      'reactionHint',
+      'reactionTyping',
+      'reactionTypingHint',
+      'reactionDone',
+      'reactionDoneHint',
+      'reactionFailed',
+      'reactionFailedHint',
+    ]) {
+      assert.equal(typeof dict[key], 'string', `${language} declares ${key}`);
+    }
+    // The explanatory hint names the identifier contract and all three defaults,
+    // so an operator knows a Unicode emoji will not work and what falls back.
+    assert.match(dict.reactionHint, /emoji_type/, `${language} hint names emoji_type`);
+    for (const identifier of ['Typing', 'DONE', 'PETRIFIED']) {
+      assert.match(dict.reactionHint, new RegExp(identifier), `${language} hint names ${identifier}`);
+    }
+    assert.match(dict.reactionTypingHint, /Typing/);
+    assert.match(dict.reactionDoneHint, /DONE/);
+    assert.match(dict.reactionFailedHint, /PETRIFIED/);
+    assert.match(dict.reactionTypingHint, /emoji_type/);
+  }
+});
+
+test('the settings body is split into tabs, with the connection tab open', async () => {
+  const html = await renderSettingsSection();
+
+  // One tab per settings group, and exactly one selected.
+  assert.match(html, /role="tablist"/);
+  assert.match(html, /aria-label="settingsTabs"/);
+  assert.equal((html.match(/role="tab"/g) || []).length, 5);
+  assert.equal((html.match(/role="tabpanel"/g) || []).length, 5);
+  assert.equal((html.match(/aria-selected="true"/g) || []).length, 1);
+  assert.match(html, /id="feishu-agent-tab-connection-[^"]*"[^>]*aria-selected="true"/);
+  for (const key of ['tabConnection', 'tabPermissions', 'tabSession', 'tabCard', 'tabInteraction']) {
+    assert.match(html, new RegExp('>' + key + '<'), 'the bar renders ' + key);
+  }
+
+  // Only the open tab contributes height; the rest stay mounted (and hidden)
+  // so switching tabs keeps unsaved edits without making the page a long scroll.
+  assert.equal((html.match(/hidden=""/g) || []).length, 4);
+  assert.match(html, /id="feishu-agent-panel-connection-[^"]*"/);
+  assert.match(html, /id="feishu-agent-panel-card-[^"]*"/);
+  assert.match(html, /id="feishu-agent-panel-interaction-[^"]*"/);
+  // The save row lives outside the panels, so it is reachable from every tab.
+  assert.ok(html.indexOf('>save<') > html.indexOf('id="feishu-agent-panel-interaction'));
+});
+
+test('the tab labels exist in both languages', async () => {
+  const plugin = await loadClientPlugin();
+  const form = snapshotStore(formSnapshot(defaultValues()));
+  const { ctx, dictionaries } = fakeContext({ form, catalog: null, strings: {} });
+  plugin.apply(ctx);
+
+  const { en, zh } = dictionaries['settings.feishu-agent'];
+  for (const [language, dict] of [['en', en], ['zh', zh]]) {
+    for (const key of ['settingsTabs', 'tabConnection', 'tabPermissions', 'tabSession', 'tabCard', 'tabInteraction']) {
+      assert.equal(typeof dict[key], 'string', language + ' declares ' + key);
+    }
+  }
+});
+

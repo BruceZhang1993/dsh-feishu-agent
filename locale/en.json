@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Feishu agent",
-    "description": "Bridge Feishu private chats and group @-mentions into DSH over the long connection: one live progress card per message, per-session workspace, model and thinking effort, and customizable card templates."
+    "description": "Bridge Feishu private chats and group @-mentions into DSH over the long connection: one live progress card per message, per-session workspace, model and thinking effort, plus connection status and a one-click permission check in Settings."
   }
 }
