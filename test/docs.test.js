@@ -139,3 +139,30 @@ function isDeepEqual(left, right) {
     return false;
   }
 }
+
+test('the README routes the account to the official connector and promises no credentials', async () => {
+  const readme = await readDoc('README.md');
+  // The account, the app binding and the event bus belong to the connector; a
+  // README that offers credential fields again would send users to fix the
+  // wrong surface, and to a plugin that no longer has those fields.
+  assert.match(readme, /@deepseek-ai\/dsh-feishu/, 'the README names the official connector');
+  assert.match(readme, /lark-cli/, 'the README names the transport');
+  assert.match(readme, /事件总线/, 'the README explains the event bus');
+  assert.doesNotMatch(readme, /一键创建机器人应用/, 'the removed creation flow is not advertised');
+  assert.doesNotMatch(readme, /FEISHU_APP_SECRET/, 'no environment credential is advertised');
+  // The settings surface it describes must be the one the page renders.
+  assert.match(readme, /binDir/, 'the README documents the one connection setting');
+  for (const phase of ['未找到 lark-cli', '账号未连接', '事件总线被其他进程占用']) {
+    assert.ok(readme.includes(phase), `the README documents the ${phase} state`);
+  }
+});
+
+test('the design notes record why the transport moved to the connector', async () => {
+  const design = await readDoc('docs/design.md');
+  // The reasoning is the part a future change would otherwise re-litigate by
+  // accident: one bus per app, and no second copy of the credential.
+  assert.match(design, /一应用一连接|只允许一条长连接/, 'the constraint is recorded');
+  assert.match(design, /凭据有两个真相|两份独立状态/, 'the credential argument is recorded');
+  assert.match(design, /another event bus is already connected/, 'the observed rejection is quoted');
+  assert.match(design, /no-cli/, 'the phase table is recorded');
+});

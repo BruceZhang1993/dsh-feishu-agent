@@ -91,10 +91,28 @@ test('allowlist mode admits a listed user and refuses everyone else', () => {
   assert.equal(refused.reason, 'not-allowlisted');
 });
 
-test('allowlist mode admits a listed group regardless of sender', () => {
-  const access = { mode: 'allowlist', allowUsers: [], allowChats: ['feishu:chat:oc_g'] };
-  assert.equal(checkAccess(access, { chatType: 'group', senderOpenId: 'ou_any', chatId: 'oc_g' }).allowed, true);
-  assert.equal(checkAccess(access, { chatType: 'group', senderOpenId: 'ou_any', chatId: 'oc_other' }).allowed, false);
+test('allowlist mode needs both the group and the sender in a group chat', () => {
+  const access = { mode: 'allowlist', allowUsers: ['ou_member'], allowChats: ['feishu:chat:oc_g'] };
+  const group = (senderOpenId, chatId) => checkAccess(access, { chatType: 'group', senderOpenId, chatId });
+
+  assert.equal(group('ou_member', 'oc_g').allowed, true, 'listed sender in a listed group');
+  const stranger = group('ou_outsider', 'oc_g');
+  assert.equal(stranger.allowed, false, 'a listed group does not vouch for every member');
+  assert.equal(stranger.reason, 'sender-not-allowlisted');
+
+  const unlistedChat = group('ou_member', 'oc_other');
+  assert.equal(unlistedChat.allowed, false, 'a listed sender still needs the group listed');
+  assert.equal(unlistedChat.reason, 'chat-not-allowlisted');
+
+  const both = group('ou_outsider', 'oc_other');
+  assert.equal(both.allowed, false);
+  assert.equal(both.reason, 'chat-not-allowlisted');
+});
+
+test('an empty allowlists refuse every group message', () => {
+  const access = { mode: 'allowlist', allowUsers: [], allowChats: [] };
+  const verdict = checkAccess(access, { chatType: 'group', senderOpenId: 'ou_any', chatId: 'oc_g' });
+  assert.equal(verdict.allowed, false);
 });
 
 test('bindings survive a reload, so a restart resumes the same session', async () => {

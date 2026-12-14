@@ -132,11 +132,13 @@ function baseModel(overrides = {}) {
   };
 }
 
-test('the result section folds each fenced code block into its own collapsed panel', () => {
+test('a card-only conclusion still folds its fenced code into collapsed panels', () => {
   const card = renderTemplate(
     defaultTemplate(),
     baseModel({
       resultMarkdown: '**结论**\n已定位到回调超时。\n\n```js\nconst a = 1;\nif (a) { return a; }\n```\n\n**处理建议**\n重启服务。',
+      // No answer text behind the conclusion: this is a template-authored card.
+      resultPlainText: '',
     }),
   );
   const body = card.body.elements;
@@ -168,11 +170,24 @@ test('the result section folds each fenced code block into its own collapsed pan
 test('folding can be turned off, leaving the fenced markdown inline', () => {
   const card = renderTemplate(
     defaultTemplate(),
-    baseModel({ resultMarkdown: '```js\nconst a = 1;\n```', foldCodeBlocks: false }),
+    baseModel({ resultMarkdown: '```js\nconst a = 1;\n```', resultPlainText: '', foldCodeBlocks: false }),
   );
   assert.equal(card.body.elements.length, 1);
   assert.equal(card.body.elements[0].tag, 'markdown');
   assert.match(card.body.elements[0].content, /^```js/);
+});
+
+test('an answer with code stays one inline markdown element, exactly as in the transcript', () => {
+  const answer = '已定位到回调超时。\n\n```js\nconst a = 1;\n```\n\n建议重启服务。';
+  const card = renderTemplate(
+    defaultTemplate(),
+    baseModel({ resultMarkdown: answer, resultPlainText: answer }),
+  );
+  const result = card.body.elements.filter((element) => element.element_id?.startsWith('result'));
+  assert.equal(result.length, 1);
+  assert.equal(result[0].tag, 'markdown');
+  assert.equal(result[0].content, answer);
+  assert.equal(card.body.elements.some((element) => element.tag === 'collapsible_panel'), false);
 });
 
 test('splitCodeBlocks handles longer fences, unclosed streams and plain prose', () => {
@@ -225,6 +240,14 @@ test('fitCard trims folded code from the tail instead of dropping the whole conc
   assert.ok(cardBytes(card) <= 28000);
   // The opening conclusion survives; the oversized snippet loses its tail.
   assert.equal(card.body.elements.some((element) => element.element_id === 'result'), true);
+  // A silent cut would read as if the answer simply stopped, so say so.
+  const holderOf = (element) => (typeof element?.content === 'string'
+    ? element
+    : element?.elements?.find((child) => typeof child?.content === 'string'));
+  const trimmed = card.body.elements
+    .map((element) => holderOf(element)?.content ?? '')
+    .find((content) => content.includes('此处截断'));
+  assert.ok(trimmed, 'the truncated conclusion carries a notice');
 });
 
 test('fitCard also trims a conclusion that starts with code', () => {

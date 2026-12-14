@@ -103,8 +103,8 @@ function fakeContext({ form, catalog, strings, selected = {} }) {
     slots,
     configForms,
     remote: {
-      session: {
-        modelCatalog: async () => ({
+      models: {
+        catalog: async () => ({
           ok: true,
           value: {
             default: { provider: 'pool', model: 'primary' },
@@ -156,7 +156,7 @@ function formSnapshot(values) {
 /** The default Host config shape, small enough to read. */
 function defaultValues() {
   return {
-    connection: { appId: 'cli_x', appSecret: '••••', domain: 'feishu', logLevel: 'warn', debug: false },
+    connection: { enabled: true, binDir: '', debug: false },
     access: { mode: 'open', allowUsers: [], allowChats: [], requireMentionInGroup: true },
     session: {
       workspace: '',
@@ -167,6 +167,8 @@ function defaultValues() {
       idleTimeoutMin: 120,
       maxSessions: 20,
       busyMode: 'steer',
+      prompt: '',
+      promptOverride: false,
     },
     card: {
       showTools: true,
@@ -231,6 +233,26 @@ test('the card tab offers the template-authoring aids before advanced is opened'
   assert.doesNotMatch(html, /templateInlineHint/);
 });
 
+test('the structured conclusion fence is hidden from the conversation view', async () => {
+  const plugin = await loadClientPlugin();
+  const form = snapshotStore(formSnapshot(defaultValues()));
+  const catalog = snapshotStore({ status: 'ready', models: null, presets: null, error: null });
+  const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
+  plugin.apply(ctx);
+
+  const layers = registrations.filter((entry) => entry.options.name === 'conversation.chat.markdown.fence');
+  assert.deepEqual(
+    layers.map((entry) => entry.options.key).sort(),
+    ['feishu-result', 'result'],
+    'both languages the Host half parses have a fence layer',
+  );
+  for (const layer of layers) {
+    // A layer that renders no children replaces the code block, so the card
+    // metadata never reaches the transcript the user reads.
+    assert.equal(renderToStaticMarkup(createElement(layer.component, { code: '{"status":"success"}' })), '');
+  }
+});
+
 test('the settings section renders real selectors for model, effort and preset', async () => {
   const plugin = await loadClientPlugin();
   const form = snapshotStore(formSnapshot(defaultValues()));
@@ -238,7 +260,7 @@ test('the settings section renders real selectors for model, effort and preset',
   const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
 
   plugin.apply(ctx);
-  assert.equal(registrations.length, 3, 'two config seats plus the row leading mark');
+  assert.equal(registrations.length, 5, 'two config seats, the row leading mark, and two fence layers');
 
   const section = registrations.find((entry) => entry.options.name === 'settings.section');
   assert.ok(section, 'settings.section is registered');
@@ -375,7 +397,7 @@ test('a store whose subscribe is a prototype method using this still works', asy
       mutate: inject.mutate,
     }),
   );
-  assert.match(html, /appId/);
+  assert.match(html, /binDir/);
   assert.match(html, /Model pool/);
 });
 
@@ -412,7 +434,7 @@ test('the plugin declares the Remote namespaces it reads', async () => {
   const plugin = await loadClientPlugin();
   // These are per-namespace services, not fields of the `remote` container:
   // omitting them makes every catalog lookup throw at runtime.
-  for (const dependency of ['remote', 'remote.session', 'remote.agentPresets']) {
+  for (const dependency of ['remote', 'remote.models', 'remote.agentPresets']) {
     assert.ok(plugin.inject.includes(dependency), `inject must declare ${dependency}`);
   }
 });
@@ -433,7 +455,7 @@ test('selectors render even when the seat delivers no inject face at all', async
     createElement(section.component, { t: (key) => key }),
   );
   assert.match(html, /<select/, 'the page still renders selectors');
-  assert.match(html, /appId/);
+  assert.match(html, /binDir/);
   // Real catalog data reached the page through the module-scope fallback.
   assert.match(html, /Model pool/);
   assert.match(html, /PTC mode/);
@@ -459,7 +481,7 @@ test('the page renders from a one-shot read when the seat delivers no store', as
       mutate: inject.mutate,
     }),
   );
-  assert.match(html, /appId/);
+  assert.match(html, /binDir/);
   assert.match(html, /<select/);
 });
 
@@ -489,7 +511,23 @@ test('the Feishu-only prompt has its own section and binds to a text area', asyn
   );
 
   assert.match(html, /agentPromptSection/);
+  assert.match(html, /agentPromptOverride/);
+  assert.match(html, /agentPromptHint/);
   assert.match(html, /<textarea[^>]*>调用工具前先确认参数。/);
+});
+
+test('checking the prompt override box swaps in the replacement hint', async () => {
+  const values = defaultValues();
+  values.session.prompt = '只按这份提示词回答。';
+  values.session.promptOverride = true;
+
+  const html = await renderSettingsSection(values);
+
+  assert.match(html, /agentPromptOverride/);
+  assert.match(html, /agentPromptGlobal/);
+  assert.match(html, /agentPromptOverrideHint/);
+  assert.doesNotMatch(html, /agentPromptHint/, 'the append hint is replaced, not shown twice');
+  assert.match(html, /<textarea[^>]*>只按这份提示词回答。/);
 });
 
 /**
@@ -520,7 +558,7 @@ async function renderSettingsSection(values) {
   );
 }
 
-test('the connection section shows the bridge status card above the credentials', async () => {
+test('the connection section shows the bridge status card above the CLI settings', async () => {
   const html = await renderSettingsSection();
 
   // On the default (connection) tab, not tucked into the advanced pane, with
@@ -540,21 +578,58 @@ test('the connection section shows the bridge status card above the credentials'
   }
   // No event has arrived yet, so the card says exactly that.
   assert.match(html, /statusNever/);
-  // The state is read before the credential fields, which is the point of the
-  // card: an operator sees whether the bridge runs before editing secrets.
+  // The state is read before the fields, which is the point of the card: an
+  // operator sees whether the bridge runs before editing anything.
   assert.ok(
-    html.indexOf('data-feishu-bridge-status') < html.indexOf('>appId<'),
-    'the status card sits above the app id field',
+    html.indexOf('data-feishu-bridge-status') < html.indexOf('data-feishu-account-source'),
+    'the status card sits above the CLI settings',
   );
 });
 
-test('the status card masks the app id it falls back to before any API answer', async () => {
+test('the connection section starts with the global bot switch', async () => {
+  const html = await renderSettingsSection();
+
+  assert.match(html, /data-feishu-bot-switch="on"/);
+  assert.match(html, /botEnabled/);
+  assert.match(html, /botEnabledHint/);
+  assert.ok(
+    html.indexOf('data-feishu-bot-switch') < html.indexOf('data-feishu-bridge-status'),
+    'the switch sits above the live status card',
+  );
+});
+
+test('a switched-off bot renders the switch as off without hiding the CLI setting', async () => {
   const values = defaultValues();
-  values.connection.appId = 'cli_9b1deb4d3b7d4bad9bdd2b0d7b3dcb6d';
+  values.connection.enabled = false;
   const html = await renderSettingsSection(values);
 
-  // The fallback comes from the form, masked through lib/permissions.js.
-  assert.match(html, /cli_9b1de…cb6d/);
+  assert.match(html, /data-feishu-bot-switch="off"/);
+  assert.match(html, /botEnabled/);
+  // Turning the bot off does not lock the page: the CLI location stays
+  // editable so an operator can fix it before switching back on.
+  assert.match(html, />binDir</);
+});
+
+test('the connection section explains where the account comes from instead of offering credentials', async () => {
+  const html = await renderSettingsSection();
+
+  assert.match(html, /data-feishu-account-source="1"/);
+  assert.match(html, /accountSourceTitle/);
+  assert.match(html, /accountSourceBody/);
+  assert.match(html, /accountSourceOpen/);
+  // The credential fields are gone for good: the connector owns them, and a
+  // second copy here would only be able to disagree with it.
+  assert.doesNotMatch(html, /data-feishu-provision/, 'no app creation panel');
+  assert.doesNotMatch(html, /provisionCreate/, 'no create button');
+  assert.doesNotMatch(html, /appSecret/, 'no secret field');
+  assert.doesNotMatch(html, /logLevel/, 'no SDK log level');
+  // Exactly one CLI setting: the directory override.
+  assert.match(html, />binDir</);
+  assert.match(html, /binDirHint/);
+  assert.ok(
+    html.indexOf('data-feishu-account-source') < html.indexOf('>binDir<'),
+    'the explanation sits above the CLI setting',
+  );
 });
 
 test('the permissions section follows the connection section with the effective scopes', async () => {
@@ -715,6 +790,42 @@ test('the settings body is split into tabs, with the connection tab open', async
   assert.ok(html.indexOf('>save<') > html.indexOf('id="feishu-agent-panel-interaction'));
 });
 
+test('the account-source note and the CLI field exist in both languages', async () => {
+  const plugin = await loadClientPlugin();
+  const form = snapshotStore(formSnapshot(defaultValues()));
+  const { ctx, dictionaries } = fakeContext({ form, catalog: null, strings: {} });
+  plugin.apply(ctx);
+
+  const { en, zh } = dictionaries['settings.feishu-agent'];
+  const keys = [
+    'accountSourceTitle',
+    'accountSourceBody',
+    'accountSourceOpen',
+    'binDir',
+    'binDirHint',
+    'statusNoCli',
+    'statusSignedOut',
+    'statusBusTaken',
+    'statusCli',
+  ];
+  for (const [language, dict] of [['en', en], ['zh', zh]]) {
+    for (const key of keys) {
+      assert.equal(typeof dict[key], 'string', language + ' declares ' + key);
+      assert.ok(dict[key].length > 0, language + ' ' + key + ' is not empty');
+    }
+  }
+  // The note has to say where the account lives, or it only removes a field.
+  assert.match(en.accountSourceBody, /dsh-feishu/, 'the English note names the connector');
+  assert.match(zh.accountSourceBody, /dsh-feishu/, 'the Chinese note names the connector');
+  // The removed surface must stay removed: a stale key would render a field
+  // with no Host setting behind it.
+  for (const [language, dict] of [['en', en], ['zh', zh]]) {
+    for (const removed of ['appId', 'appSecret', 'logLevel', 'provisionTitle', 'provisionCreate']) {
+      assert.equal(dict[removed], undefined, language + ' no longer declares ' + removed);
+    }
+  }
+});
+
 test('the tab labels exist in both languages', async () => {
   const plugin = await loadClientPlugin();
   const form = snapshotStore(formSnapshot(defaultValues()));
@@ -729,3 +840,75 @@ test('the tab labels exist in both languages', async () => {
   }
 });
 
+
+test('the access section offers the refusal list, with the allowlist guard in open mode', async () => {
+  const plugin = await loadClientPlugin();
+  const openValues = defaultValues();
+  const form = snapshotStore(formSnapshot(openValues));
+  const catalog = snapshotStore({ status: 'ready', models: null, presets: null, error: null });
+  const { ctx, registrations } = fakeContext({ form, catalog, strings: {} });
+  plugin.apply(ctx);
+  const section = registrations.find((entry) => entry.options.name === 'settings.section');
+  const inject = section.options.inject();
+
+  const renderPage = () =>
+    renderToStaticMarkup(
+      createElement(section.component, {
+        t: (key) => key,
+        configForm: inject.configForm,
+        catalogStore: inject.catalogStore,
+        peekConfig: inject.peekConfig,
+        peekCatalog: inject.peekCatalog,
+        loadCatalog: inject.loadCatalog,
+        mutate: inject.mutate,
+      }),
+    );
+
+  // Open mode: no refusals are recorded, and the page says so instead of
+  // showing an empty list that looks broken.
+  const open = renderPage();
+  assert.match(open, /accessEventsOnlyAllowlist/);
+  assert.doesNotMatch(open, /data-feishu-access-events/);
+
+  // Allowlist mode: the panel takes over, and the two textareas stay below it.
+  openValues.access.mode = 'allowlist';
+  form.set(formSnapshot(openValues));
+  const listed = renderPage();
+  // Server rendering never runs the fetch effect, so the panel is in its first
+  // frame: a placeholder, not the "nobody was refused" claim.
+  assert.match(listed, />loading</, 'the panel renders its loading state');
+  assert.match(listed, /allowUsersHint/, 'the manual allow lists stay editable');
+});
+
+test('the refusal panel strings exist in both languages', async () => {
+  const plugin = await loadClientPlugin();
+  const form = snapshotStore(formSnapshot(defaultValues()));
+  const { ctx, dictionaries } = fakeContext({ form, catalog: null, strings: {} });
+  plugin.apply(ctx);
+  const { en, zh } = dictionaries['settings.feishu-agent'];
+  const keys = [
+    'accessEventsHint',
+    'accessEventsEmpty',
+    'accessEventsRefresh',
+    'accessEventsClear',
+    'accessEventsUnavailable',
+    'accessEventsOnlyAllowlist',
+    'accessEventGroup',
+    'accessEventP2p',
+    'accessEventCount',
+    'accessEventChat',
+    'accessEventReasonChat',
+    'accessEventReasonSender',
+    'accessEventReasonUser',
+    'accessAllow',
+    'accessDismiss',
+    'accessAllowed',
+    'accessAllowAlready',
+  ];
+  for (const [language, dict] of [['en', en], ['zh', zh]]) {
+    for (const key of keys) {
+      assert.equal(typeof dict[key], 'string', language + ' declares ' + key);
+      assert.ok(dict[key].length > 0, language + ' ' + key + ' is not empty');
+    }
+  }
+});

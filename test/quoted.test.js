@@ -15,7 +15,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { FeishuClient, quotedTextFromMessage } from '../lib/feishu/index.js';
+import { quotedTextFromMessage } from '../lib/feishu/index.js';
+import { FeishuCliClient } from '../lib/lark/client.js';
+import { fakeRunner } from './helpers/fake-cli.js';
 import { ConversationManager, feishuContextText } from '../lib/session/manager.js';
 import { SessionRegistry } from '../lib/session/registry.js';
 
@@ -338,46 +340,33 @@ test('a quoted image has no text and is not reported as a parse failure', () => 
   assert.equal(text, '');
 });
 
-test('getMessage normalizes the API envelope and keeps the reply ids', async () => {
-  const calls = [];
-  const sdk = {
-    Client: class {
-      constructor() {
-        this.im = {
-          message: {
-            get: async (payload) => {
-              calls.push(payload);
-              return {
-                code: 0,
-                data: {
-                  items: [
-                    {
-                      message_id: 'om_parent',
-                      parent_id: '',
-                      root_id: 'om_root',
-                      thread_id: 'omt_1',
-                      msg_type: 'text',
-                      deleted: false,
-                      sender: { id: 'ou_a', sender_type: 'user' },
-                      body: { content: JSON.stringify({ text: '被引用的原文' }) },
-                    },
-                  ],
-                },
-              };
-            },
+test('getMessage normalizes the CLI response and keeps the reply ids', async () => {
+  const { runner, calls } = fakeRunner({
+    routes: {
+      'GET /open-apis/im/v1/messages/': {
+        items: [
+          {
+            message_id: 'om_parent',
+            parent_id: '',
+            root_id: 'om_root',
+            thread_id: 'omt_1',
+            msg_type: 'text',
+            deleted: false,
+            sender: { id: 'ou_a', sender_type: 'user', sender_name: '张三' },
+            body: { content: JSON.stringify({ text: '被引用的原文' }) },
           },
-        };
-      }
+        ],
+      },
     },
-    LoggerLevel: { error: 0, warn: 1, info: 2, debug: 3 },
-  };
-  const client = new FeishuClient({ appId: 'a', appSecret: 'b', sdk });
-  await client.ensureClient();
+  });
+  const client = new FeishuCliClient({ runner, executable: '/fake/bin/lark-cli' });
   const message = await client.getMessage('om_parent');
-  assert.equal(calls[0].path.message_id, 'om_parent');
+  assert.equal(calls[0].path, '/open-apis/im/v1/messages/om_parent');
   // Cards are only readable in raw mode; the parameter is ignored for text.
-  assert.equal(calls[0].params.card_msg_content_type, 'raw_card_content');
+  assert.equal(calls[0].options.params.card_msg_content_type, 'raw_card_content');
   assert.equal(message.messageId, 'om_parent');
+  assert.equal(message.rootId, 'om_root');
+  assert.equal(message.threadId, 'omt_1');
   assert.equal(message.senderOpenId, 'ou_a');
   assert.equal(message.senderType, 'user');
   assert.equal(message.messageType, 'text');
@@ -386,23 +375,8 @@ test('getMessage normalizes the API envelope and keeps the reply ids', async () 
 });
 
 test('getMessage reports a recalled message as recalled instead of throwing', async () => {
-  const sdk = {
-    Client: class {
-      constructor() {
-        this.im = {
-          message: {
-            get: async () => ({
-              code: 0,
-              data: { items: [{ message_id: 'om_gone', msg_type: 'text', deleted: true, body: {} }] },
-            }),
-          },
-        };
-      }
-    },
-    LoggerLevel: { error: 0, warn: 1, info: 2, debug: 3 },
-  };
-  const client = new FeishuClient({ appId: 'a', appSecret: 'b', sdk });
-  await client.ensureClient();
+  const { runner } = fakeRunner({ routes: { 'GET /open-apis/im/v1/messages/': { items: [] } } });
+  const client = new FeishuCliClient({ runner, executable: '/fake/bin/lark-cli' });
   const message = await client.getMessage('om_gone');
   assert.equal(message.deleted, true);
   assert.equal(message.text, '');
@@ -482,71 +456,3 @@ test('a missing message read capability does not fail the turn', async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
-
-test('a read message carries its sender name, so a quote can name who wrote it', async () => {
-  const sdk = {
-    Client: class {
-      constructor() {
-        this.im = {
-          message: {
-            get: async () => ({
-              code: 0,
-              data: {
-                items: [
-                  {
-                    message_id: 'om_p',
-                    msg_type: 'text',
-                    deleted: false,
-                    sender: { id: 'ou_a', sender_type: 'user' },
-                    body: { content: JSON.stringify({ text: '被引用的原文' }) },
-                  },
-                ],
-              },
-            }),
-          },
-        };
-        this.contact = { v3: { user: { get: async () => ({ code: 0, data: { user: { name: '张三' } } }) } } };
-      }
-    },
-    LoggerLevel: { error: 0, warn: 1, info: 2, debug: 3 },
-  };
-  const client = new FeishuClient({ appId: 'a', appSecret: 'b', sdk });
-  await client.ensureClient();
-  const message = await client.getMessage('om_p');
-  assert.equal(message.senderName, '张三');
-});
-
-test('a failed name lookup costs the quote nothing but the label', async () => {
-  const sdk = {
-    Client: class {
-      constructor() {
-        this.im = {
-          message: {
-            get: async () => ({
-              code: 0,
-              data: {
-                items: [
-                  {
-                    message_id: 'om_p',
-                    msg_type: 'text',
-                    deleted: false,
-                    sender: { id: 'ou_a', sender_type: 'user' },
-                    body: { content: JSON.stringify({ text: '被引用的原文' }) },
-                  },
-                ],
-              },
-            }),
-          },
-        };
-        this.contact = { v3: { user: { get: async () => { throw new Error('no contact scope'); } } } };
-      }
-    },
-    LoggerLevel: { error: 0, warn: 1, info: 2, debug: 3 },
-  };
-  const client = new FeishuClient({ appId: 'a', appSecret: 'b', sdk });
-  await client.ensureClient();
-  const message = await client.getMessage('om_p');
-  assert.equal(message.senderName, '');
-  assert.equal(message.text, '被引用的原文');
-});
-

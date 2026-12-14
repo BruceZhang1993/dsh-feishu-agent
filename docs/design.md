@@ -12,6 +12,62 @@
 
 代价是放弃 dsh-im 已有的审批/通知总线；收益是卡片与会话这两块能按需求做到位。
 
+## 1b. 传输层为什么改成官方连接器的 lark-cli
+
+最初这一版自己开了 SDK 的 `WSClient`，也用 SDK 收消息、发消息。现在这套被整体替换成「挂在官方连接器 `@deepseek-ai/dsh-feishu` 的 `lark-cli` 上」，原因不是想复用代码，而是三个具体的故障模式：
+
+### 一应用一连接：重复收事件是设计缺陷，不是配置问题
+
+飞书对每个应用只允许一条长连接。一旦两个消费者各开一条，事件会被投递两遍 —— 用户 @ 一次机器人，却跑了两轮。CLI 自己也检测这件事，第二个消费者直接以 validation 错误退出：
+
+```text
+another event bus is already connected to this app (1 remote event connection(s) detected via API);
+only one bus should run globally to avoid duplicate event delivery
+```
+
+连接器已经是这个应用的「所有者」（它保管账号、绑定应用、提供登录）。连接只能是它的，本插件只能是**附着者**。所以收消息改成 `lark-cli event consume <EventKey>`：CLI 起总线、本插件只读它 stdout 的 NDJSON。
+
+### 凭据不该有两个真相
+
+自持 `appId` / `appSecret` 意味着「连接器认为应用是 A」和「插件认为应用是 A」是两份独立状态，可以不一致：改了 CLI 的绑定，插件仍拿旧密钥去连；清空了插件配置，CLI 的账号还在。现在插件里没有任何凭据，**不存在“连到连接器不认识的应用”这种状态**。`connection.appId` / `appSecret` / `domain` / `logLevel` 全部从 schema 删掉，只留 `enabled` / `binDir` / `debug`。
+
+### 出站 API 用 `api` 逃生口，而不是让 CLI 帮我们抽象
+
+`lark-cli api <METHOD> <PATH>` 是它文档里明确写的「任意接口」通道，`--params` / `--data` / `-o` 都支持，正好覆盖本插件要的全部调用：发消息、回复（`reply_in_thread`）、CardKit 建卡与整卡更新（`sequence` 用调用方自己的计数器）、reaction 增删、读消息（`raw_card_content`）、下载附件、查询与申请 scope。**没有为这件事新增一个 CLI 抽象层**，所以 CLI 升级也不会让某个自定义封装失效。
+
+### 代价，以及为什么值得
+
+| 代价 | 量级 | 为什么可以接受 |
+| --- | --- | --- |
+| 每次出站调用多一个子进程 | 本机实测约 **+0.45s**（CLI 启动本身仅 14ms，其余是网络） | 卡片更新是 900ms 节流后的整卡写入，多 0.45s 不改变体感；一次 turn 里出站调用是十几个量级，不是几百个 |
+| 入站多一层进程边界 | 一行 NDJSON 解析 | 解析逻辑与分帧在 `lib/lark/events.js`，跨 chunk 的半行、非 JSON 诊断行、多行错误信封都有单测 |
+| 大 body 要走临时文件 | 一次 `mkdtemp` + 一次写 | CLI 的 `--data` 不接受 `-`，卡片文档很容易超过命令行长度；临时目录 0700、调用返回即删 |
+| 进程生命周期要自己管 | stdin EOF → SIGTERM → SIGKILL 三级 | 用 stdin 关闭作为优雅退出（CLI 文档定义的语义），另两级兜底，`stop()` 会 await 到底 |
+
+### 实现上踩到的两个真问题
+
+两个都是**只有真机跑才会暴露**的，单测写的假 CLI 一开始也没抓到：
+
+1. **`api` 返回的是已解包的 `data`**，不是完整信封。所以 `bot/v3/info` 的身份在顶层 `open_id`，不在 `bot.open_id` —— 按 SDK 的形状写，身份会读成空字符串，然后**所有群里的 @ 都不算 @**（这正是历史 bug 的重演）。现在两种形状都接受。
+2. **CLI 的错误信封是 pretty-print 的多行 JSON**，不是一行。逐行解析只会看到 `{`、`"ok": false,` 这些碎片，真正的 `message` / `subtype` 全丢了，用户只能看到「退出码 2」。现在按花括号深度累积到闭合再解析（引号内的括号不计），于是「another event bus is already connected…」能原样出现在设置页。
+
+### 状态机也跟着换了名字
+
+旧的 phase 是 `unconfigured` / `reconnecting` / `disconnected`，描述一条自己持有的 socket。现在描述**能不能接上那条属于别人的总线**，所以按用户下一步要做什么排序：
+
+| phase | 含义 | 用户下一步 |
+| --- | --- | --- |
+| `no-cli` | 找不到可执行的 `lark-cli` | 装连接器 / 让它下载完 / 填 `binDir` |
+| `signed-out` | CLI 有，但没有可用账号 | 连接器插件页「关联应用」+「登录」 |
+| `bus-taken` | 账号可用，但总线被别的进程占着 | 停掉那个消费者 |
+| `connecting` | 正在订阅 | 等 |
+| `connected` | 两个 EventKey 都订上了 | — |
+| `error` | 上一次订阅失败 | 看详情 |
+| `disabled` | 全局开关关了 | 打开并保存 |
+
+`binDir` 一旦填了就**只认它**：官方连接器在 `binDir` 没有可执行文件时会加载失败，而插件这边如果静默回退到 PATH 上的另一份安装，就会拿 A 的账号跑 B 的应用 —— 那看起来像「机器人答错账号」，不像配置错误。
+
+
 ## 2. 权限预算：只花 level 1
 
 飞书开放平台没有"免审"这个标签，真正的判定是权限等级：`level 1` 普通权限申请后直接生效，`level 2` 需要管理员审批。逐个核验过（`https://open.feishu.cn/api/tools/scope/list` 可查全部 1442 个 scope 的 level）后确定：
@@ -44,8 +100,8 @@
 - **一个 turn 一张卡**：需求是"每条消息一张新卡片"，且进度卡与结论卡是同一实体，卡片头从蓝变绿/橙/红。用同一张卡就地改色，比"进度一张、结论一张"少一半消息噪音。
 - **CardKit 实体 + 全量更新**：`cardkit.v1.card.update` 每次传完整卡片 JSON。局部更新（`batchUpdate` / `cardElement.content`）在流式打字上更省，但会引入"哪一段归谁管"的状态机；对 900ms 节流的进度卡来说，全量更新的体积远低于 30KB 上限，简单可靠优先。
 - **节流合并**：CardKit 对单个卡片实体有频率限制。`CardController` 只保留最新状态、按间隔最多写一次、失败只上报不重试（重试风暴比卡片短暂过期更糟）。
-- **体积收敛**：飞书单卡上限 30KB。`fitCard` 按"页脚 → 思考 → 工具 → 进度"的顺序丢弃，最后才截断结论正文——丢的是辅助信息，不是结论。
-- **代码块折叠**：卡片 2.0 的 markdown 没有折叠语法，唯一折叠机制是 `collapsible_panel`。所以结论区的围栏代码块在渲染时被拆成「正文 markdown + 折叠代码面板 + 正文 markdown」，面板标题带语言与行数；默认折叠，设置里可整体关掉。`{{result}}` 占位符不参与拆分——它只能塞进一个 markdown 元素。
+- **体积收敛**：飞书单卡上限 30KB。`fitCard` 按"页脚 → 思考 → 工具 → 进度"的顺序丢弃，最后才截断结论正文——丢的是辅助信息，不是结论。真被截断时正文末尾会补一句「此处截断，完整回答见 DSH 会话」，避免读者以为是模型话没说完。
+- **卡片正文 = 原始回答**：飞书卡片和 DSH 会话必须说同一件事，所以结论区直接渲染模型回答的原文，围栏代码块原样内联在同一个 markdown 元素里，不拆面板、不改顺序。卡片 2.0 的 markdown 没有折叠语法，唯一折叠机制是 `collapsible_panel`；只有在没有回答文本支撑、结论完全由模板造出来时，才按「代码块折叠」设置把围栏拆成「正文 markdown + 折叠代码面板 + 正文 markdown」。`{{result}}` 占位符始终只塞进一个 markdown 元素。
 
 ## 5. 结果上色：结构化结论块
 
@@ -57,7 +113,7 @@
 ```
 ````
 
-插件解析后摘掉代码块（正文保持干净），用 `status` 决定颜色，用 `summary`/`advice`/`evidence` 填结论区。
+插件解析后摘掉代码块（正文保持干净），把这段 JSON 只当元数据：`status` 决定颜色，`summary` 做卡片标题，`advice` 仅在正文没有重复它时补在结论后，`evidence` 不渲染。结论区本身仍是回答原文——卡片与 DSH 会话逐字一致。这段 JSON 只属于卡片元数据，所以 Client 半边在 DSH 会话里注册 `conversation.chat.markdown.fence` 的 `result` / `feishu-result` 空层，把围栏整块替换掉——否则宿主聊天流会把它当普通代码块显示出来。
 
 考虑过另外两条路并否决：
 - **只看 turn end reason**：区分不出"查完了但没定位到"这种情况。
@@ -71,7 +127,11 @@
 
 这意味着**不能见请求就答**——那会把浏览器端会话的审批悄悄抢走。所以两个 handler 第一件事都是查"这个 session 是不是本插件管的会话"，不是就 `next()` 让出去。
 
-超时一律**失败关闭**（`unavailable` / 拒绝），绝不把"没人回"当成"同意"。
+**这两个监听必须 `prepend`。** 宿主里另有一个更早注册的 waterfall 监听：Web 应用自带的 `dsh-api-remotes` 在启动时就把 `approval/request` 和 `user-questions/request` 转发给所有已连接的 DSH 浏览器（`API_REMOTE_FORWARDED_EVENTS` 白名单，mode `waterfall`），并等浏览器作答。waterfall 按注册顺序执行，浏览器那条监听比任何用户插件都早，于是**飞书会话的提问会先被浏览器抢答**：飞书这边一张问题卡都发不出去，DSH 界面里却能正常选（实测现象：Agent 提问后飞书只显示在跑、5 分钟没反应；会话日志里 `ask_user_question` 的结果是浏览器侧的 `ASK_CANCELLED`，而不是本插件的超时跳过）。改成 `{ prepend: true }` 后本插件先拿到请求，非自己的会话立刻 `next()` 让出去，浏览器会话行为不变。
+
+超时一律**失败关闭**（`unavailable` / 拒绝），绝不把"没人回"当成"同意"。提问的整批问题共用同一个截止时间（所有槽位在同一 tick 注册），否则 N 个问题会叠成 N 倍 `answerTimeoutSec`。
+
+**回答有两条路**：卡片按钮和直接回消息。没给 `options` 的问题只有后一条（卡片会提示"请直接回复消息作答"），所以入站纯文本在进入正常派发前先问一次"这个会话有没有等待中的问题"，有就当作该问题的 `custom` 自由文本答案；`/command` 先于这一步处理，`/stop` 仍然能中止卡在提问上的 turn。
 
 ## 7. 已核验的平台约束（实现依据）
 
@@ -154,18 +214,40 @@
 
 未出现在列表里的权限说明应用版本本身没开通，这两个接口帮不上忙；UI 给的是开发者后台深链 `…/app/<app_id>/auth?q=<scope>&op_from=openapi`（飞书 99991672 错误里用的就是这个形式）。
 
-设置页 ↔ Host 的通信没有走 Remote：Remote namespace 是构建期固定的应用装配，第三方插件无法在运行时注册新的 namespace。Web 组合本来就有 `webServer`，插件按 `dsh-model-pool` 的做法注册自己的 `/api/feishu-agent` 前缀路由，浏览器端同源 `fetch`。这条路由没有额外认证（宿主默认只监听回环地址），因此只暴露状态快照与权限操作，不返回 App Secret；凭据解析仍只发生在 Host 内。
+### 设置页 ↔ Host
 
-连接状态在 Host 内存里合成（phase / detail / connectedAt / lastEventAt / 会话数），不落盘；`$DSH_HOME/feishu-agent/status.json` 仍作为支持排查用的旁路记录。
+设置页是一个浏览器插件，读不到 Host 的 Cordis 服务，所以状态与权限操作都走一条同源的 `/api/feishu-agent` 前缀路由（`webServer` 注册，宿主默认只监听回环地址）。这条路由没有额外认证，因此它**没有任何秘密可以返回**：状态快照里只有 CLI 路径、脱敏 App ID 与会话计数。
 
-### 为什么"连接中"会卡住（以及现在的处理）
+快照不是缓存，每次请求都现场探测：
 
-设置服务在插件激活后的第一次 `describe()` 会补发一次 `settings/document-updated`，即使配置根本没变。第一版把"凭据变了 → 重开连接"的判断写成"当前凭据 ≠ 已连接凭据"，于是在连接还处于握手中时就把 FeishuClient `dispose()` 了。而飞书 SDK 在握手中关闭客户端时**既不触发 onReady 也不触发 onError**，`connect()` 的 await 永远不落地 → 设置页永远显示"连接中"，`/reconnect` 也因为"已有连接尝试"而拒绝。
+1. `findExecutable(binDir)` —— 有没有可执行的 `lark-cli`；
+2. `lark-cli auth status --json` —— 绑的是哪个应用、bot 身份有没有可用 token；
+3. `lark-cli event status --json` —— 本地总线在不在跑。
 
-现在的约束写在两处：
+先探测后合成，而不是读内存：用户可能在这一分钟里刚装好 CLI、刚登录、或刚停掉另一个消费者，缓存只会把人送去修错的东西。`$DSH_HOME/feishu-agent/status.json` 仍作为支持排查用的旁路记录。
 
-- Host：同凭据的连接中尝试不会被设置事件打扰（`pendingCredentials` 比较）；`/reconnect` 走强制重启（递增 attempt generation 作废旧尝试，再新建客户端），旧尝试被 generation guard 隔离，不能覆盖新状态。
-- FeishuClient：`dispose()` 会 reject 正在等待的握手；另有 30 秒连接看门狗与每连接 15 秒的握手预算，超时上报为可重试的错误，而不是无限"连接中"。看门狗不关 socket，SDK 后台自愈后状态仍会翻回"已连接"。
+### 那个「设置页一直显示连接中」的老 bug，现在从结构上没有了
+
+旧实现在这里踩过一个很深的坑：设置服务在插件激活后的第一次 `describe()` 会补发一次 `settings/document-updated`，即使配置没变。第一版据此在握手期间 `dispose()` 了客户端，而 SDK 在握手中关闭时**既不触发 onReady 也不触发 onError**，`connect()` 永远挂着 —— 设置页就停在「连接中」，`/reconnect` 也因为「已有尝试」而拒绝。
+
+当时的修法是双保险：Host 用 `pendingCredentials` 比较避免同凭据重连，`/reconnect` 递增 generation 作废旧尝试；客户端 `dispose()` 会 reject 挂起的握手，另有 30 秒看门狗与 15 秒握手预算。
+
+现在这条路径整体不存在了，因为**没有握手**：订阅是一个子进程，它的生命周期是显式的 ——
+
+- 就绪以 stderr 的 `[event] ready event_key=…` 为准，没等到就以 `readyTimeoutMs` 失败（不是无限等）；
+- 退出码与错误信封都有明确语义（2 校验、3 鉴权、4/5 网络），CLI 打印的是结构化 JSON，可以直接把 `subtype` / `message` 转给页面；
+- 进程僵住时 `stop()` 走 stdin EOF → SIGTERM → SIGKILL，并 await 到底，不会留一个孤儿进程占着总线。
+
+所以「连接中」只在这两种情况下出现：真的在订阅，或者订阅还没超时。超时之后一定是 `error` 带原因，不会是别的。
+
+### 全局开关：退订，而不是断开 socket
+
+`connection.enabled` 是 volatile，通过设置事件热更新，不重启插件。关闭时 Host 递增 attempt generation 并 `dispose()` 当前客户端，也就是**停掉两个订阅进程**；generation guard 保证被作废的旧尝试不会把状态写回「已连接」。同时清空 `liveExecutable`，重新打开时既有的「CLI 路径变了就重订阅」路径会自然重新订阅，不需要第二份启动逻辑。
+
+设置事件仍可能早于 live config refs 观察到写入，所以事件到来时先核对一次开关，250ms 后再核对一次。核对是幂等的：已连接不动，已关闭不连，重复事件不会引起反复订阅。关闭期间 `/reconnect` 返回 409 `disabled` —— 否则开关只是隐藏了 UI，机器人其实还订着。
+
+关闭只停订阅，不杀正在执行的 turn：manager 在每次写卡片时才解析 live client，重新打开后会接着更新同一张卡片。
+
 
 ## 11. 消息表情回执：为什么用表情，而不是再发一条消息
 
@@ -180,4 +262,55 @@
 5. **三个标识可配置。** 飞书的表情目录很大，`emoji_type` 是一串标识符（`Typing` / `DONE` / `PETRIFIED` 只是默认值），不同租户对"完成/失败"的偏好也不一样；写死三个标识等于把用户锁在一种审美上。配置化的代价只是三个字符串。
 
 权限上这两个接口接受 `im:message` 或 `im:message.reactions:write_only`（任一即可），前者已在 §2 的必需预算里，所以必需权限没有增加。权限自检把它登记为**可选**项 `message.reaction`，且只在 `reaction.enabled` 打开时检查：只授权了 `im:message:send_as_bot` 的租户照样能收发消息，只是消息上不会有表情——报「可选权限未授权」而不是失败，因为表情不是消息通路的一部分，补不上也不该让一个本来可用的应用看起来坏了。
+
+
+
+## 12. 应用与账号：为什么本插件不再提供「一键创建」
+
+上一版这里有一整套一键创建：Host 自己走 RFC 8628 设备授权、自己拼 `addons` 预选权限、自己把拿到的 App Secret 写回配置。迁移到官方连接器后整套删掉了，理由是它**本身就是那个冲突的源头**：
+
+1. **它会直接覆盖正在用的应用。** 一键创建拿到新凭据后写回 `connection.appId`/`appSecret`，而 CLI 那边绑定的仍是旧应用 —— 同一个「机器人」在两处指向不同应用，收消息的是 A、发消息的是 B。这正是「凭据有两个真相」的具体形态。
+2. **连接器已经提供了同一件事，而且更好。** 它的插件页做 `link-app`（`lark-cli config init --new`，替换 CLI 的默认应用）、`sign-in`（`lark-cli auth login`）和 `check`。账号的创建/选择/登录只做一次、只存一处，才是正确的最小面。
+3. **删除比兼容更安全。** 留着两套创建入口，用户点哪套决定系统进入哪种不一致状态；删掉之后这个问题在结构上不存在。
+
+现在设置页这一段只剩一块**说明**（`AccountSourceNote`），告诉用户账号在哪、并给一个跳到连接器插件页的按钮。`lib/provision.js` 与它的 47 处单测一并删除；`/api/feishu-agent/provision/*` 三条路由也删除。
+
+保留的是**权限自检与代申请**（§10）：那部分只读应用已申请的 scope，并替用户向管理员发起授权，不涉及任何凭据的迁移，所以仍然归本插件 —— 因为「本插件需要哪些 scope」只有本插件知道。
+
+### 由此带来的一个真实约束
+
+飞书同一应用只有一条长连接，而桌面端里跑着的**旧版本插件**就占着它。迁移验证时实测到了这一点：新传输层订阅时 CLI 直接拒绝，
+
+```text
+another event bus is already connected to this app (1 remote event connection(s) detected via API)
+```
+
+这不是迁移没做好，而是**旧连接没有退出的必然结果**。所以这是一次需要重启 Host 的变更：旧插件行卸载（或新插件接管）后，总线才空出来。设置页把这种情况报成 `bus-taken` 并给出「停掉那个消费者」的提示，而不是显示「连接中」让人干等。
+
+
+## 13. 访问控制：两张名单是"与"，不是"或"
+
+`allowlist` 模式下 `allowUsers` 与 `allowChats` 各自回答一个问题：**谁能用**、**在哪儿能用**。第一版把它们写成"命中任一条即放行"，于是把群加进白名单就等于把群里每个人都放行了——一条 `@机器人` 只来自一个人，群里列不列举和这个人有没有权限是两件事。现在改成同时满足：
+
+| 场景 | 判定 |
+| --- | --- |
+| 私聊 | 发送者在 `allowUsers` |
+| 群聊 | 群在 `allowChats` **且** 发送者（也就是 @ 机器人的那个人）在 `allowUsers` |
+
+拒绝原因是可区分的（`chat-not-allowlisted` / `sender-not-allowlisted`），日志里能直接看出差哪一项，运维不用猜是群没加还是人没加。被挡回的**群消息静默丢弃**：群里人多，"你不在白名单" 是说给管理员听的，不该刷在群消息流里；只有私聊才回一句提示，因为对方只在自己的会话里看到它。
+
+这条规则的含义要说清楚：把一个新群加进 `allowChats` 之后，群里还需要有人被加进 `allowUsers` 才能用——否则这个群对所有人都是静的。
+
+### 静默丢弃的代价：管理员看不见该加谁
+
+"静默丢弃"对群里是对的，对管理员却不成立：被挡回的人没有任何反馈，日志也会滚走，于是"该把谁加进名单"变成了一个只能靠问的工作。所以被挡回的消息会留下一条**可点的记录**：
+
+- 落在 `DSH_HOME/feishu-agent/access-events.json`，与 `sessions.json` 同级、同一个原子写入风格；插件在飞书未连接时也会建这个 store，因为"修访问控制"正是断线时最常做的事。
+- 按 **(chat, sender)** 去重而不是按消息：一个热闹的群里一个陌生人反复 @，不该把其他人从有限长度的列表里挤出去；重复出现只累加 `count` 并更新 `lastAt`。
+- 记录里存 id、显示名、被拒原因、消息预览和次数——都是管理员在飞书里本来就看得见的东西，不引入新的敏感信息。显示名不依赖可选的 `contact` 权限：先用 `im.message.get` 的 `with_sender_name` 回读那条被拒的消息（只要 `im:message:readonly`），再退回群成员列表（`im:chat:readonly`），最后才试可选的 `contact` 接口；都拿不到才显示 open_id；历史记录在设置页第一次打开时后台补一次名字，轮询刷新后就能看到。
+- 上限 50 条，超出按 `lastAt` 淘汰最久未出现的。
+
+一键加白走的是和「保存」按钮**同一条写入路径**（`settings.mutate` 写 `access.allowUsers` / `access.allowChats`），所以既持久又立刻生效。这里有一个容易写错的地方：群聊被挡时的原因可能是 `chat-not-allowlisted`，但**只把发送者加进 `allowUsers` 并不能让这个群通过**——下一个条件仍然拦着它。按钮因此按"私聊一张、群聊两张"的规则补：群聊同时写入 `allowUsers` 和 `allowChats`，并且各自只写缺的那张（已存在的前缀写法 `feishu:` / `feishu:chat:` 会归一化后比较，不会写成两份）。整条记录在加白后被删除，因为已经没有可再做的动作；面板会在列表变化后刷新配置快照，让下面的文本框显示刚加进去的条目。
+
+同一路径的另一个好处是：Host 没有 `settings` 服务时（headless 部署），按钮会明确报 `settings-unavailable`，而不是"看起来点了没反应"。
 

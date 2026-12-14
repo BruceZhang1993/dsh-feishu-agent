@@ -3,21 +3,13 @@ import test from 'node:test';
 
 import { buildSaveOps } from '../client/save-ops.js';
 
-test('a typed secret becomes an app-secret write, never a bare "secret" path', () => {
-  // This is the regression that made saving credentials fail: the draft key
-  // `secret` was sent as the config path `secret`, which the Host refuses.
-  const ops = buildSaveOps({ secret: 'app-secret-value', 'connection.appId': 'cli_x' }, 'app-secret-value');
-  assert.deepEqual(
-    ops.map((op) => op.path.join('.')),
-    ['connection.appId', 'connection.appSecret'],
-  );
-  assert.equal(ops.some((op) => op.path.join('.') === 'secret'), false);
-  assert.equal(ops.at(-1).value, 'app-secret-value');
-});
-
-test('the clear-secret toggle writes an empty secret and is not its own path', () => {
-  const ops = buildSaveOps({ clearSecret: true }, '');
-  assert.deepEqual(ops, [{ op: 'set', path: ['connection', 'appSecret'], value: '' }]);
+test('a draft key becomes one nested settings path, never a bare key', () => {
+  // The regression this guards: a draft key that is not a config path used to be
+  // sent verbatim, and the Host refuses the whole batch for a path the schema
+  // does not know. Every write must therefore be a real nested path.
+  const ops = buildSaveOps({ 'connection.binDir': '/opt/lark', 'card.showTools': false });
+  assert.deepEqual(ops.map((op) => op.path.join('.')), ['connection.binDir', 'card.showTools']);
+  assert.equal(ops.some((op) => op.path.length === 1), false, 'no bare top-level path');
 });
 
 test('nested configuration paths are split from their dotted draft key', () => {
@@ -28,9 +20,9 @@ test('nested configuration paths are split from their dotted draft key', () => {
   ]);
 });
 
-test('an empty draft with no secret produces no writes', () => {
-  assert.deepEqual(buildSaveOps({}, ''), []);
-  assert.deepEqual(buildSaveOps(undefined, ''), []);
+test('an empty draft produces no writes', () => {
+  assert.deepEqual(buildSaveOps({}), []);
+  assert.deepEqual(buildSaveOps(undefined), []);
 });
 
 test('undefined values are skipped, since they are not JSON', () => {
@@ -38,11 +30,14 @@ test('undefined values are skipped, since they are not JSON', () => {
   assert.deepEqual(ops, [{ op: 'set', path: ['session', 'model'], value: '' }]);
 });
 
-test('a typed secret wins over the clear toggle only when both are set to write', () => {
-  // The page cannot reach this state, but the builder must still be total.
-  const ops = buildSaveOps({ clearSecret: true }, 'typed');
-  assert.deepEqual(
-    ops.map((op) => op.value),
-    ['typed', ''],
-  );
+test('an empty dotted segment is dropped instead of producing an invalid path', () => {
+  const ops = buildSaveOps({ 'session..model': 'primary', '': 'ignored' });
+  assert.deepEqual(ops, [{ op: 'set', path: ['session', 'model'], value: 'primary' }]);
+});
+
+test('page-only keys never reach the Host as configuration', () => {
+  // The page keeps no local-only keys now that it holds no credential, but the
+  // filter is what keeps a future one from being written as a config path.
+  const ops = buildSaveOps({ secret: 'should-not-be-written', 'card.showTools': true });
+  assert.deepEqual(ops.map((op) => op.path.join('.')), ['card.showTools']);
 });

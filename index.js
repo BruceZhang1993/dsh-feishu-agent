@@ -25,9 +25,13 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
-import { Config, resolveSecret } from './lib/config.js';
-import { FeishuClient } from './lib/feishu/index.js';
+import { AccessEventStore } from './lib/access-events.js';
+import { Config } from './lib/config.js';
+import { createInboundGate } from './lib/inbound-gate.js';
 import { ApiError, mountApi } from './lib/http-api.js';
+import { FeishuCliClient } from './lib/lark/client.js';
+import { findExecutable } from './lib/lark/cli.js';
+import { bridgeSnapshot, explainStartFailure, openCli, readAccount, readBusStatus } from './lib/lark/probe.js';
 import {
   applyErrorOutcome,
   consoleBaseUrl,
@@ -67,6 +71,15 @@ const VERSION = (() => {
  * identical pending set is therefore not re-requested within this window.
  */
 const APPLY_COOLDOWN_MS = 5 * 60 * 1000;
+
+/**
+ * How long the refusal list waits for missing display names before answering.
+ *
+ * The page polls, so an unresolved name would only appear on the next tick; a
+ * short head start makes the first paint already carry the name in the common
+ * case, while a slow Feishu call cannot turn the route into a spinner.
+ */
+const ACCESS_NAME_WAIT_MS = 1500;
 
 /**
  * Defaults for the reaction block, applied by the Host rather than only by the
@@ -112,20 +125,47 @@ export function apply(ctx, config) {
   };
   const warn = (message) => log('warn', message);
 
+  /**
+   * Whether the bot's global switch is on.
+   *
+   * An absent ref answers `true`: an older stored config, a test double or a
+   * deployment that predates the switch keeps the bot running.
+   *
+   * @returns {boolean} on state.
+   */
+  const bridgeEnabled = () => config?.connection?.enabled?.get?.() !== false;
+
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh');
   const storeDir = join(home, 'feishu-agent');
 
-  /** @type {FeishuClient|null} */
+  /** @type {FeishuCliClient|null} */
   let feishu = null;
   /** @type {SessionRegistry|null} */
   let registry = null;
+  /**
+   * Recent allowlist refusals.
+   *
+   * Created with the plugin rather than with the connection: the Settings page
+   * must be able to list and clear them while the bot is switched off or its
+   * credentials are still missing, which is exactly when an administrator is
+   * most likely to be fixing access.
+   */
+  const accessStore = new AccessEventStore({ directory: storeDir, warn });
+  /**
+   * The store's first read.
+   *
+   * Every Settings route awaits it: a page opened right after the plugin mounts
+   * would otherwise list refusals from memory only and look empty until the
+   * file finished loading, which is indistinguishable from "nobody was refused".
+   */
+  const accessReady = accessStore.load();
   /** @type {ConversationManager|null} */
   let conversations = null;
   /** @type {ApprovalBridge|null} */
   let approvals = null;
   let connectPromise = null;
-  /** Credentials the live socket was opened with, so a change can be detected. */
-  let liveCredentials = '';
+  /** The CLI installation the live subscription was opened with, so a change can be detected. */
+  let liveExecutable = '';
   let disposed = false;
   let idleTimer = null;
   /** Last connection failure, so Settings can explain why the bridge is down. */
@@ -133,33 +173,17 @@ export function apply(ctx, config) {
   /** Most recent authorization request: { signature, at }, for the cooldown. */
   let lastApply = null;
   /**
+   * Drops messages created while the bot was off and redeliveries of ones
+   * already handled. Reset when a long connection comes up.
+   */
+  const inboundGate = createInboundGate();
+  /**
    * Monotonic connection-attempt id. A superseded attempt may finish after its
    * replacement started; the guard keeps it from touching live state.
    */
   let startGeneration = 0;
-  /** Credentials the pending attempt is using, so a settings event can leave it alone. */
-  let pendingCredentials = '';
-
-  /**
-   * Resolve a configured secret, consulting the credentials store when the
-   * value is an `env:` reference the environment does not carry.
-   *
-   * @param {string} value - configured value.
-   * @returns {string} resolved secret.
-   */
-  const credentialResolver = (value) =>
-    resolveSecret(value, {
-      readCredential(name) {
-        try {
-          const credentials = ctx.get?.('credentials');
-          const record = credentials?.resolve?.({ kind: 'reference', name });
-          if (record && typeof record.then === 'function') return undefined;
-          return typeof record === 'string' ? record : undefined;
-        } catch {
-          return undefined;
-        }
-      },
-    });
+  /** The CLI path the pending attempt is using, so a settings event can leave it alone. */
+  let pendingExecutable = '';
 
   /**
    * Record the bridge's observable state next to the conversation store.
@@ -186,7 +210,9 @@ export function apply(ctx, config) {
         JSON.stringify({
           ...current,
           ...patch,
-          appId: credentialResolver(config.connection.appId.get()).slice(0, 8) + '…',
+          enabled: bridgeEnabled(),
+          cliPath: liveExecutable,
+          appId: String(feishu?.appId ?? ''),
           conversations: registry?.size ?? 0,
           updatedAt: Date.now(),
         }, null, 2),
@@ -198,35 +224,51 @@ export function apply(ctx, config) {
   };
 
   /**
-   * Bring the bridge up: registry, then the long connection.
+   * Bring the bridge up: registry, then the event subscription.
    *
-   * Idempotent at every stage, which matters because the connection can be
-   * retried after a transient failure: the event subscriptions and the approval
-   * waterfall are mounted once, and a retry only re-attempts the socket.
+   * Idempotent at every stage, which matters because the subscription can be
+   * retried after a transient failure: the approval waterfall and the session
+   * layer are mounted once, and a retry only re-subscribes.
    *
    * @returns {Promise<void>}
    */
   const start = async () => {
     if (disposed) return;
+    if (!bridgeEnabled()) {
+      await writeStatus({ phase: 'disabled', detail: 'bot switched off in Settings', connectedAt: null });
+      return;
+    }
     if (connectPromise) return connectPromise;
     const generation = ++startGeneration;
     connectPromise = (async () => {
       try {
-        const appId = credentialResolver(config.connection.appId.get());
-        const appSecret = credentialResolver(config.connection.appSecret.get());
-        const wanted = appId && appSecret ? `${appId}\u0000${appSecret}` : '';
-        pendingCredentials = wanted;
+        // The connection belongs to the official Feishu connector: it owns
+        // `lark-cli`, the app binding and the single event bus Feishu allows per
+        // app. This plugin only attaches to that bus, so "is there a connection"
+        // here means "is the CLI installed and its account usable".
+        const cli = openCli({
+          binDir: config.connection.binDir.get(),
+          log: (level, message) => log(level, message),
+        });
+        pendingExecutable = cli.executable;
         lastStartError = '';
-        if (!wanted) {
+        if (cli.executable === '') {
           log(
             'warn',
-            'feishu-agent: missing appId/appSecret — set them in Settings → Feishu, or export FEISHU_APP_ID / FEISHU_APP_SECRET. The bridge stays disconnected.',
+            'feishu-agent: lark-cli was not found — install @deepseek-ai/dsh-feishu (or finish its CLI download) and connect the Feishu account on its plugin page. The bridge stays disconnected.',
           );
+          await writeStatus({ phase: 'no-cli', detail: 'lark-cli not found', connectedAt: null });
+          return;
+        }
+        const account = await readAccount(cli.runner);
+        if (!account.ok) {
+          log('warn', `feishu-agent: the Feishu CLI has no usable account (${account.detail})`);
+          await writeStatus({ phase: 'signed-out', detail: account.detail, connectedAt: null });
           return;
         }
 
         // A previous attempt may have built the session layer and then failed at
-        // the socket; reuse it rather than double-subscribing.
+        // the subscription; reuse it rather than subscribing twice.
         if (!conversations) {
           await mkdir(storeDir, { recursive: true });
           registry = new SessionRegistry({ directory: storeDir, warn });
@@ -260,14 +302,21 @@ export function apply(ctx, config) {
         await feishu?.dispose();
         if (generation !== startGeneration) return;
 
-        const client = new FeishuClient({
-          appId,
-          appSecret,
-          domain: config.connection.domain.get(),
-          logLevel: config.connection.logLevel.get(),
+        const client = new FeishuCliClient({
+          runner: cli.runner,
+          executable: cli.executable,
           log: (level, message) => log(level, message),
         });
+        // The account facts are read through the same runner the client uses, so
+        // the App ID in the status document is the one the CLI is actually bound
+        // to — not a value this plugin keeps a copy of.
+        client.appId = account.appId;
+        client.brand = account.brand;
         feishu = client;
+        // A connection that just came up marks the boundary between replayed
+        // history and live input. Reconnects move it forward too: a backlog
+        // flushed after a dropped socket must not run as new turns.
+        client.on('ready', () => inboundGate.reset());
         client.on('message', (event) => {
           void handleInbound(event).catch((error) => {
             log('error', `feishu-agent: inbound failed: ${error?.message ?? error}`);
@@ -283,15 +332,21 @@ export function apply(ctx, config) {
         await client.connect();
         if (generation !== startGeneration) {
           // Superseded while the handshake was in flight: drop this socket and
-          // leave the replacement alone.
+          // leave the replacement alone. Clear the pointer only when it is still
+          // this client, so a switch-off that raced the assignment cannot leave
+          // a disposed client looking connected to the next reconcile.
+          if (feishu === client) feishu = null;
           await client.dispose();
           return;
         }
-        liveCredentials = wanted;
+        // The subscription resolves only after the CLI announced readiness, so
+        // the floor can be taken here: everything before it is history.
+        if (inboundGate.floor() === 0) inboundGate.reset();
+        liveExecutable = cli.executable;
         lastStartError = '';
         startIdleSweeper();
-        await writeStatus({ connectedAt: Date.now(), phase: 'connected', detail: 'long connection ready' });
-        log('info', `feishu-agent: connected (${registry.size} stored conversation(s))`);
+        await writeStatus({ connectedAt: Date.now(), phase: 'connected', detail: 'event bus ready' });
+        log('info', `feishu-agent: subscribed (${registry.size} stored conversation(s))`);
       } catch (error) {
         if (generation !== startGeneration) return;
         throw error;
@@ -299,40 +354,71 @@ export function apply(ctx, config) {
     })().finally(() => {
       if (generation === startGeneration) {
         connectPromise = null;
-        pendingCredentials = '';
+        pendingExecutable = '';
       }
     });
     return connectPromise;
   };
 
   /**
-   * Tear down the current connection and start a fresh attempt.
+   * Tear down the current subscription and start a fresh attempt.
    *
-   * An in-flight attempt is orphaned rather than awaited: the SDK can hold a
-   * handshake open indefinitely, and waiting for it is exactly how the bridge
-   * used to get stuck reporting "connecting" with no way to retry.
+   * A subscription can wedge — the CLI's bus may be held by another process, or
+   * a child may never announce readiness — so an in-flight attempt is orphaned
+   * rather than awaited. The generation guard keeps a superseded attempt from
+   * writing state after its replacement started.
    *
    * @returns {Promise<void>} settles after the new attempt has been kicked off.
    */
   const restartConnection = async () => {
     startGeneration += 1;
     connectPromise = null;
-    pendingCredentials = '';
+    pendingExecutable = '';
     lastStartError = '';
     const previous = feishu;
     feishu = null;
     try {
       await previous?.dispose();
     } catch {
-      /* a broken socket must not block the retry */
+      /* a broken subscription must not block the retry */
     }
-    liveCredentials = '';
+    liveExecutable = '';
     void start().catch((error) => {
       if (disposed) return;
-      lastStartError = error?.message ?? String(error);
+      lastStartError = explainStartFailure(error).message;
       log('error', `feishu-agent: connection attempt failed: ${lastStartError}`);
       void writeStatus({ phase: 'error', detail: lastStartError });
     });
+  };
+
+  /**
+   * Close the bridge on the global switch.
+   *
+   * Disposing the client ends the event subscription — the CLI's own bus, and
+   * with it the account, stays exactly as the connector left it. Clearing
+   * `liveExecutable` makes the settings listener subscribe again when the switch
+   * comes back on. A turn that is already running keeps going locally: its card
+   * updates are dropped while the subscription is closed and resume once it is
+   * back, because the manager resolves the live client per write.
+   *
+   * @param {string} [reason] - detail shown by the Settings status card.
+   * @returns {Promise<void>}
+   */
+  const stopBridge = async (reason = 'bot switched off in Settings') => {
+    startGeneration += 1;
+    connectPromise = null;
+    pendingExecutable = '';
+    liveExecutable = '';
+    lastStartError = '';
+    const previous = feishu;
+    feishu = null;
+    try {
+      await previous?.dispose();
+    } catch {
+      /* a broken subscription must not block the switch */
+    }
+    await writeStatus({ phase: 'disabled', detail: reason, connectedAt: null });
+    log('info', 'feishu-agent: bot switched off; event subscription closed');
   };
 
   /** Sweep idle conversations on a coarse timer. */
@@ -363,18 +449,8 @@ export function apply(ctx, config) {
   // permission endpoints; nothing here starts or reopens the long connection.
 
   /**
-   * Resolve the credentials currently configured, unmasked.
-   * @returns {{ appId: string, appSecret: string, domain: 'feishu'|'lark' }} resolved values.
-   */
-  const currentCredentials = () => ({
-    appId: credentialResolver(config.connection.appId.get()),
-    appSecret: credentialResolver(config.connection.appSecret.get()),
-    domain: config.connection.domain.get(),
-  });
-
-  /**
    * Feature flags that decide which optional permissions are required.
-   * @returns {{ requireMentionInGroup: boolean, attachmentsEnabled: boolean, quotedContext: boolean }} flags.
+   * @returns {{ requireMentionInGroup: boolean, attachmentsEnabled: boolean, quotedContext: boolean, reactions: boolean }} flags.
    */
   const featureFlags = () => ({
     requireMentionInGroup: config.access.requireMentionInGroup.get() !== false,
@@ -384,78 +460,87 @@ export function apply(ctx, config) {
   });
 
   /**
-   * A client for API calls that do not need the long connection.
+   * The CLI runner for calls that need no subscription.
    *
-   * Permission checks only use tenant-token REST calls, so they work while the
-   * socket is still connecting and must never disturb the connected client.
+   * Permission checks and account reads are plain CLI calls, so they work while
+   * the event streams are still connecting and must never disturb them.
    *
-   * @param {{ appId: string, appSecret: string, domain: 'feishu'|'lark' }} credentials - app credentials.
-   * @returns {FeishuClient} an unconnected client.
+   * @returns {{ executable: string, runner: object|null }} the CLI.
    */
-  const makeApiClient = (credentials) => new FeishuClient({
-    appId: credentials.appId,
-    appSecret: credentials.appSecret,
-    domain: credentials.domain,
-    logLevel: config.connection.logLevel.get(),
+  const apiCli = () => openCli({
+    binDir: config.connection.binDir.get(),
     log: (level, message) => log(level, message),
   });
 
   /**
    * The Settings connection snapshot.
-   * @returns {object} JSON-serializable bridge facts.
+   *
+   * It answers "can this bridge receive and answer messages", which is now a
+   * question about the CLI and its account rather than about a socket this
+   * process holds. `account` and `bus` are probed here instead of cached: the
+   * user may install the CLI, link an app or stop a competing consumer at any
+   * moment, and a stale snapshot would send them to fix the wrong thing.
+   *
+   * @returns {Promise<object>} JSON-serializable bridge facts.
    */
-  const bridgeStatus = () => {
-    const credentials = currentCredentials();
-    const configured = Boolean(credentials.appId && credentials.appSecret);
-    const live = feishu?.status ?? null;
-    let phase = 'disconnected';
-    if (!configured) phase = 'unconfigured';
-    else if (live?.connected === true) phase = 'connected';
-    else if (live?.detail === 'reconnecting') phase = 'reconnecting';
-    else if (connectPromise) phase = 'connecting';
-    else if (lastStartError) phase = 'error';
-    let detail = live?.detail ?? '';
-    if (!configured) detail = 'App ID / App Secret are not configured';
-    else if (phase === 'error') detail = lastStartError;
-    else if (phase === 'connecting') detail = 'connecting';
-    else if (phase === 'disconnected') detail = live?.detail || 'not connected';
+  const bridgeStatus = async () => {
+    const cli = apiCli();
+    const account = cli.runner === null
+      ? { ok: false, appId: '', brand: 'feishu', botReady: false, userReady: false, userName: '', userOpenId: '', detail: 'lark-cli not found' }
+      : await readAccount(cli.runner);
+    const bus = cli.runner === null ? { running: false, detail: '' } : await readBusStatus(cli.runner);
+    const enabled = bridgeEnabled();
+    const snapshot = bridgeSnapshot({
+      executable: cli.executable,
+      enabled,
+      account,
+      bus,
+      client: feishu,
+      extra: {
+        conversations: registry?.size ?? 0,
+        consoleBase: account.ok ? consoleBaseUrl(account.brand === 'lark' ? 'lark' : 'feishu', account.appId) : '',
+        version: VERSION,
+        pendingStart: connectPromise !== null,
+      },
+    });
+    if (!enabled) return snapshot;
+    // A failure recorded by the last attempt outranks the pre-subscription
+    // reading: it names what actually went wrong.
+    if (lastStartError !== '' && snapshot.phase !== 'connected') {
+      const explained = explainStartFailure({ message: lastStartError });
+      return { ...snapshot, phase: explained.code === 'bus-taken' ? 'bus-taken' : 'error', detail: explained.message, hint: explained.hint };
+    }
+    return snapshot;
+  };
+
+  /**
+   * The CLI context a permission operation needs.
+   * @returns {{ executable: string, runner: object, appId: string, brand: 'feishu'|'lark' }} the context.
+   */
+  const permissionContext = async () => {
+    const cli = apiCli();
+    if (cli.runner === null) {
+      throw new ApiError(400, 'no-cli', 'lark-cli was not found; install @deepseek-ai/dsh-feishu or finish its CLI download first.');
+    }
+    const account = await readAccount(cli.runner);
+    if (!account.ok) {
+      throw new ApiError(400, 'not-configured', account.detail || 'The Feishu CLI has no usable account; connect one on the connector\'s plugin page.');
+    }
     return {
-      phase,
-      connected: phase === 'connected',
-      configured,
-      detail,
-      appId: configured ? maskAppId(credentials.appId) : '',
-      domain: credentials.domain,
-      botName: feishu?.botName ?? '',
-      botOpenId: feishu?.botOpenId ?? '',
-      connectedAt: live?.connectedAt ?? null,
-      lastEventAt: live?.lastEventAt ?? null,
-      conversations: registry?.size ?? 0,
-      consoleBase: configured ? consoleBaseUrl(credentials.domain, credentials.appId) : '',
-      version: VERSION,
-      checkedAt: Date.now(),
+      executable: cli.executable,
+      runner: cli.runner,
+      appId: account.appId,
+      brand: account.brand === 'lark' ? 'lark' : 'feishu',
     };
   };
 
   /**
-   * Build the API client for one permission operation.
-   * @returns {{ credentials: object, client: FeishuClient }} resolved context.
-   */
-  const permissionContext = () => {
-    const credentials = currentCredentials();
-    if (!credentials.appId || !credentials.appSecret) {
-      throw new ApiError(400, 'not-configured', 'App ID and App Secret are not configured');
-    }
-    return { credentials, client: makeApiClient(credentials) };
-  };
-
-  /**
    * Read the tenant's scope grants and compare them with the configured features.
-   * @param {FeishuClient} client - API client.
-   * @param {object} credentials - app credentials.
+   * @param {object} context - result of {@link permissionContext}.
    * @returns {Promise<object>} the check result.
    */
-  const readScopes = async (client, credentials) => {
+  const readScopes = async (context) => {
+    const client = new FeishuCliClient({ runner: context.runner, executable: context.executable });
     let listed;
     try {
       listed = await client.listScopes();
@@ -469,7 +554,7 @@ export function apply(ctx, config) {
     }
     return {
       ...evaluateScopes(listed, requirementsFor(featureFlags())),
-      consoleBase: consoleBaseUrl(credentials.domain, credentials.appId),
+      consoleBase: consoleBaseUrl(context.brand, context.appId),
     };
   };
 
@@ -477,10 +562,7 @@ export function apply(ctx, config) {
    * Check whether every needed Feishu scope is granted.
    * @returns {Promise<object>} the check result.
    */
-  const checkPermissions = async () => {
-    const { credentials, client } = permissionContext();
-    return readScopes(client, credentials);
-  };
+  const checkPermissions = async () => readScopes(await permissionContext());
 
   /**
    * Ask the tenant administrator for the scopes that are still pending.
@@ -492,8 +574,9 @@ export function apply(ctx, config) {
    * @returns {Promise<object>} the apply outcome with a fresh check attached.
    */
   const applyPermissions = async () => {
-    const { credentials, client } = permissionContext();
-    const before = await readScopes(client, credentials);
+    const context = await permissionContext();
+    const client = new FeishuCliClient({ runner: context.runner, executable: context.executable });
+    const before = await readScopes(context);
     if (before.complete) {
       return { applied: false, code: 'already-complete', appliedAt: null, message: '', check: before };
     }
@@ -519,13 +602,13 @@ export function apply(ctx, config) {
       lastApply = { signature, at: now };
       // "Nothing left to authorize" is a race: re-read so the page can show the
       // grant that just landed instead of the stale pending list.
-      const check = outcome.code === 'no-pending' ? await readScopes(client, credentials) : before;
+      const check = outcome.code === 'no-pending' ? await readScopes(context) : before;
       return { applied: false, code: outcome.code, appliedAt: now, message: outcome.message, check };
     }
     lastApply = { signature, at: now };
     let check = before;
     try {
-      check = await readScopes(client, credentials);
+      check = await readScopes(context);
     } catch {
       /* the request was accepted; a failed re-read must not hide that */
     }
@@ -533,18 +616,51 @@ export function apply(ctx, config) {
   };
 
   /**
-   * Reopen the long connection after a failure.
+   * Re-subscribe after a failure.
    * @returns {Promise<{ accepted: boolean, status: object }>} whether a new attempt started.
    */
   const reconnectBridge = async () => {
-    const credentials = currentCredentials();
-    if (!credentials.appId || !credentials.appSecret) {
-      throw new ApiError(400, 'not-configured', 'App ID and App Secret are not configured');
+    if (!bridgeEnabled()) {
+      throw new ApiError(409, 'disabled', 'The bot is switched off in Settings → Connection. Turn it on and save before reconnecting.');
     }
-    // Force a fresh attempt even when one is still in flight: a stuck handshake
-    // has no timeout of its own, so waiting for it would make this button dead.
+    const cli = apiCli();
+    if (cli.runner === null) {
+      throw new ApiError(400, 'no-cli', 'lark-cli was not found; install @deepseek-ai/dsh-feishu or finish its CLI download first.');
+    }
+    const account = await readAccount(cli.runner);
+    if (!account.ok) {
+      throw new ApiError(400, 'not-configured', account.detail || 'The Feishu CLI has no usable account; connect one on the connector\'s plugin page.');
+    }
+    // Force a fresh attempt even when one is still in flight: a subscription can
+    // wedge on a bus another process holds, and waiting would make this dead.
     await restartConnection();
-    return { accepted: true, status: bridgeStatus() };
+    return { accepted: true, status: await bridgeStatus() };
+  };
+
+  /**
+   * Make the running bridge match the global switch.
+   *
+   * Called on every settings change: switching off closes the subscription,
+   * switching on subscribes again. The caller checks once more shortly after the
+   * event, because the settings service can announce a write before these live
+   * config refs observe it.
+   *
+   * @returns {void}
+   */
+  const reconcileSwitch = () => {
+    if (disposed) return;
+    if (!bridgeEnabled()) {
+      if (feishu !== null || connectPromise !== null || liveExecutable !== '') void stopBridge();
+      return;
+    }
+    // Already subscribed, or an attempt is in flight: nothing to do.
+    if (feishu !== null || connectPromise !== null) return;
+    void start().catch((error) => {
+      if (disposed) return;
+      lastStartError = explainStartFailure(error).message;
+      log('error', `feishu-agent: connection attempt failed: ${lastStartError}`);
+      void writeStatus({ phase: 'error', detail: lastStartError });
+    });
   };
 
   // ── inbound ─────────────────────────────────────────────────────────────
@@ -586,13 +702,284 @@ export function apply(ctx, config) {
   };
 
   /**
+   * Explain one access refusal to the private-chat sender.
+   *
+   * Only private chats are answered: the refusal names the sender's own open_id,
+   * which belongs in the admin's config rather than in a group's message list.
+   *
+   * @param {object} event - normalized inbound event.
+   * @returns {string} the message to send back.
+   */
+  const denialText = (event) =>
+    `⛔ 未授权。\n请管理员在插件配置的 access.allowUsers 中加入 \`${event.senderOpenId}\`，或把 access.mode 设为 open。`;
+
+  /**
+   * The live settings service, captured when the Host publishes one.
+   *
+   * Allowlisting from the Settings page has to persist the new list: it is the
+   * profile's configuration, not page state, and the running bridge reads it
+   * through live refs. Writing through the settings service is what makes the
+   * one-click button both durable and immediately effective.
+   *
+   * Held rather than looked up per call because the service arrives through a
+   * scoped inject child, not through this plugin's own inject list; a bare
+   * ctx.get('settings') answers undefined on a Host that does mount it.
+   *
+   * @type {{ current: object|null }}
+   */
+  const settingsRef = { current: null };
+
+  /**
+   * The settings service, or null when this deployment has none.
+   * @returns {object|null} the service.
+   */
+  const settingsService = () =>
+    settingsRef.current && typeof settingsRef.current.mutate === 'function' ? settingsRef.current : null;
+
+  /**
+   * Resolve the display name of the person a refusal row describes.
+   *
+   * The message itself is the best source: `im.message.get` returns the sender's
+   * name with `with_sender_name`, and that only needs the message-read scope the
+   * bridge already has — no contact permission. The member list is the fallback
+   * for a message that can no longer be read (recalled, or recorded by an older
+   * build); the contact API is last, because it is the optional scope a
+   * one-click created app usually does not carry.
+   *
+   * @param {object} row - the stored refusal.
+   * @returns {Promise<string>} the name, or '' when every source is unavailable.
+   */
+  const resolveAccessSenderName = async (row) => {
+    if (row.senderName !== '') return row.senderName;
+    if (!feishu) return '';
+    if (row.messageId !== '') {
+      try {
+        const name = await feishu.getSenderName(row.messageId);
+        if (name !== '') return name;
+      } catch (error) {
+        log('debug', `feishu-agent: cannot read sender of ${row.messageId}: ${error?.message ?? error}`);
+      }
+    }
+    const memberName = await feishu.getChatMemberName(row.chatId, row.senderOpenId);
+    if (memberName !== '') return memberName;
+    return await feishu.getUserName(row.senderOpenId);
+  };
+
+  /** Refusal rows whose names are being resolved right now, so callers do not stack lookups. */
+  const accessEnrichInflight = new Set();
+  /** Rows already retried by the list read, so an unresolvable id is asked once per process. */
+  const accessEnrichAttempted = new Set();
+
+  /**
+   * Fill in the display names a refusal could not resolve synchronously.
+   *
+   * The inbound path must not wait on API reads before deciding access, so the
+   * row is stored with ids only and the names are attached afterwards. A row
+   * whose message and chat are both unreadable keeps its bare id, which is what
+   * the page already renders for an unresolved name.
+   *
+   * @param {object} row - the stored refusal.
+   * @returns {Promise<void>}
+   */
+  const enrichAccessEvent = async (row) => {
+    if (!feishu) return;
+    try {
+      const senderName = await resolveAccessSenderName(row);
+      const chatName = row.chatType === 'group' && !row.chatName ? (await feishu.getChatInfo(row.chatId)).name : row.chatName;
+      if (senderName === row.senderName && chatName === row.chatName) return;
+      accessStore.enrich(row.id, { senderName, chatName });
+    } catch (error) {
+      log('debug', `feishu-agent: cannot resolve names for ${row.id}: ${error?.message ?? error}`);
+    }
+  };
+
+  /**
+   * Enrich one row in the background, at most one lookup per row at a time.
+   * @param {object} row - the stored refusal.
+   * @returns {void}
+   */
+  const enrichAccessEventDetached = (row) => {
+    if (accessEnrichInflight.has(row.id)) return;
+    accessEnrichInflight.add(row.id);
+    void enrichAccessEvent(row).finally(() => accessEnrichInflight.delete(row.id));
+  };
+
+  /**
+   * Resolve names for rows already on disk, at most once per row per process.
+   *
+   * Rows recorded before names were resolvable — or whose lookup failed at the
+   * time — would otherwise stay bare forever. The Settings page polls the list,
+   * so healing the rows in the background costs the route no latency and the
+   * names appear on the next refresh.
+   *
+   * @param {object[]} rows - the rows just listed.
+   * @returns {void}
+   */
+  const healAccessEventNames = (rows) => {
+    /** @type {Promise<void>[]} */
+    const pending = [];
+    if (!feishu) return pending;
+    for (const row of rows) {
+      const missingSender = row.senderName === '';
+      const missingChat = row.chatType === 'group' && row.chatName === '';
+      if (!missingSender && !missingChat) continue;
+      if (accessEnrichInflight.has(row.id) || accessEnrichAttempted.has(row.id)) continue;
+      accessEnrichAttempted.add(row.id);
+      accessEnrichInflight.add(row.id);
+      pending.push(enrichAccessEvent(row).finally(() => accessEnrichInflight.delete(row.id)));
+    }
+    return pending;
+  };
+
+  /**
+   * Reduce one allowlist entry to the bare id it names.
+   *
+   * The schema accepts a `feishu:` (and `feishu:chat:`) prefix as an alternative
+   * spelling, so "is this sender already listed?" must compare the ids, not the
+   * strings — otherwise a hand-written entry and the button's canonical one
+   * would look like two different people.
+   *
+   * @param {unknown} value - configured or candidate entry.
+   * @returns {string} the bare id.
+   */
+  const allowlistKey = (value) => String(value ?? '').trim().replace(/^feishu:chat:/, '').replace(/^feishu:/, '');
+
+  /**
+   * The canonical spelling this plugin writes into the allowlists.
+   *
+   * The prefixed form is what the Config descriptions document, and it keeps a
+   * user id from ever being mistaken for a chat id if the two are read side by
+   * side in the file.
+   *
+   * @param {string} bare - the id.
+   * @param {'user'|'chat'} kind - which list it belongs to.
+   * @returns {string} the entry to store.
+   */
+  const allowlistEntry = (bare, kind) => (kind === 'chat' ? `feishu:chat:${bare}` : `feishu:${bare}`);
+
+  /**
+   * Add one refused sender (and, in a group, its chat) to the allowlists.
+   *
+   * Both lists are requirements in `allowlist` mode, so allowing only the
+   * sender would leave a group conversation still refused — the button would
+   * look like it worked and change nothing. Private chats need the user only.
+   *
+   * @param {{ id?: string }} query - request query naming the refusal row.
+   * @returns {Promise<object>} the new lists, the allowed row and the remaining events.
+   */
+  const allowAccessEvent = async (query) => {
+    await accessReady;
+    const id = String(query?.id ?? '');
+    if (id === '') throw new ApiError(400, 'missing-id', 'An access event id is required.');
+    const row = accessStore.list().find((entry) => entry.id === id);
+    if (!row) throw new ApiError(404, 'event-not-found', 'That access event is no longer recorded.');
+
+    const users = (config.access.allowUsers.get() ?? []).map((entry) => String(entry));
+    const chats = (config.access.allowChats.get() ?? []).map((entry) => String(entry));
+    const hasUser = users.some((entry) => allowlistKey(entry) === row.senderOpenId);
+    const hasChat = chats.some((entry) => allowlistKey(entry) === row.chatId);
+    // A group needs the chat too: allowing only the sender would leave the very
+    // conversation that was refused still refused.
+    const needsChat = row.chatType === 'group' && !hasChat;
+    const changed = !hasUser || needsChat;
+
+    if (changed) {
+      const settings = settingsService();
+      if (!settings) {
+        throw new ApiError(503, 'settings-unavailable', 'This Host does not serve the settings service, so the allowlist cannot be written. Add the entry in the plugin configuration file instead.');
+      }
+      /** @type {Array<{ op: 'set', path: string[], value: unknown }>} */
+      const ops = [];
+      if (!hasUser) ops.push({ op: 'set', path: ['access', 'allowUsers'], value: [...users, allowlistEntry(row.senderOpenId, 'user')] });
+      if (needsChat) ops.push({ op: 'set', path: ['access', 'allowChats'], value: [...chats, allowlistEntry(row.chatId, 'chat')] });
+      await settings.mutate('feishu-agent', ops);
+      log('info', `feishu-agent: allowlisted ${row.senderOpenId}${needsChat ? ` and ${row.chatId}` : ''} from Settings`);
+    }
+
+    // The row has done its job: nothing about it is still actionable.
+    accessStore.remove(row.id);
+    return {
+      allowed: {
+        userId: row.senderOpenId,
+        chatId: needsChat ? row.chatId : '',
+        alreadyPresent: !changed,
+      },
+      events: accessStore.list(),
+    };
+  };
+
+  /**
+   * Forget one refusal without allowing it.
+   * @param {{ id?: string }} query - request query naming the row.
+   * @returns {object} the remaining events.
+   */
+  const dismissAccessEvent = async (query) => {
+    await accessReady;
+    const id = String(query?.id ?? '');
+    if (id === '') throw new ApiError(400, 'missing-id', 'An access event id is required.');
+    if (!accessStore.remove(id)) {
+      // Already gone (another tab dismissed it): answer the current list rather
+      // than fail an idempotent action.
+      return { events: accessStore.list() };
+    }
+    return { events: accessStore.list() };
+  };
+
+  /**
+   * Forget every refusal.
+   * @returns {object} the empty list.
+   */
+  const clearAccessEvents = async () => {
+    await accessReady;
+    accessStore.clear();
+    return { events: [] };
+  };
+
+  /**
+   * The Settings view of recent refusals.
+   * @returns {object} mode, the events and the live allowlists.
+   */
+  const readAccessEvents = async () => {
+    await accessReady;
+    // Fill in names the refusal could not resolve at the time. Wait a short
+    // budget for them so the first paint already reads as a person; a slower
+    // lookup keeps running and the page's poll shows it on the next tick.
+    const pending = healAccessEventNames(accessStore.list());
+    if (pending.length > 0) {
+      let timer = null;
+      const budget = new Promise((resolve) => {
+        timer = setTimeout(resolve, ACCESS_NAME_WAIT_MS);
+        timer.unref?.();
+      });
+      await Promise.race([Promise.allSettled(pending), budget]);
+      clearTimeout(timer);
+    }
+    const events = accessStore.list();
+    return {
+      mode: String(config.access.mode.get?.() ?? 'open'),
+      events,
+      allowUsers: (config.access.allowUsers.get?.() ?? []).map((entry) => String(entry)),
+      allowChats: (config.access.allowChats.get?.() ?? []).map((entry) => String(entry)),
+      file: accessStore.file,
+    };
+  };
+
+  /**
    * Handle one normalized inbound message end to end.
    * @param {object} event - normalized inbound event.
    * @returns {Promise<void>}
    */
   const handleInbound = async (event) => {
-    if (disposed) return;
+    if (disposed || !bridgeEnabled()) return;
     if (!event?.chatId || !event?.senderOpenId) return;
+    // History is not input: a backlog replayed when the socket reopens (or the
+    // bot is switched back on) is dropped before it can start a turn, and a
+    // redelivered message id never runs twice on the same connection.
+    if (!inboundGate.accept(event)) {
+      const created = Number.isFinite(event.createTime) ? new Date(event.createTime).toISOString() : 'unknown';
+      log('info', `feishu-agent: ignored replayed ${event.messageId} (created ${created})`);
+      return;
+    }
     debug('feishu-agent: inbound %s type=%s mentionedBot=%s', event.messageId, event.messageType, event.mentionedBot);
     void writeStatus({ lastEventAt: Date.now(), lastChatType: event.chatType, lastMessageType: event.messageType });
 
@@ -610,7 +997,23 @@ export function apply(ctx, config) {
     const verdict = checkAccess(access, event);
     if (!verdict.allowed) {
       log('info', `feishu-agent: rejected ${event.chatId} sender=${event.senderOpenId} (${verdict.reason})`);
-      await sendText(event, `⛔ 未授权。\n请管理员在插件配置的 access.allowUsers 中加入 \`${event.senderOpenId}\`，或把 access.mode 设为 open。`);
+      // Keep the refusal actionable. A dropped message leaves the admin nothing
+      // to click, so the row is stored and the Settings page offers to allow
+      // this sender (and, in a group, this chat) in one step.
+      const recorded = accessStore.record({
+        chatType: event.chatType,
+        chatId: event.chatId,
+        senderOpenId: event.senderOpenId,
+        senderName: event.senderName,
+        messageId: event.messageId,
+        reason: verdict.reason,
+        text: event.text,
+      });
+      if (recorded !== null) enrichAccessEventDetached(recorded);
+      // A refused group message is left unanswered on purpose: the group may be
+      // large, and "you are not allowlisted" is for the admin, not the room. The
+      // log line above carries the same facts for whoever runs the deployment.
+      if (event.chatType !== 'group') await sendText(event, denialText(event));
       return;
     }
 
@@ -620,6 +1023,20 @@ export function apply(ctx, config) {
     const command = parseCommand(text);
     if (command) {
       await runCommand(event, conversation, command);
+      return;
+    }
+
+    // A waiting question owns the next plain text in its conversation. The
+    // card's buttons are one answer path; typing is the other, and the only
+    // one a question without options has. Commands were handled first, so
+    // /stop still aborts a turn stuck on a question instead of answering it.
+    const answeringSession = event.messageType === 'text' ? registry?.get(conversation)?.sessionId : undefined;
+    if (answeringSession && approvals?.answerWithText?.({
+      chatId: event.chatId,
+      sessionId: answeringSession,
+      text,
+    }) === true) {
+      log('info', `feishu-agent: text reply answered the pending question in ${event.chatId}`);
       return;
     }
 
@@ -826,14 +1243,15 @@ export function apply(ctx, config) {
 
   // ── lifecycle ───────────────────────────────────────────────────────────
 
-  // Lazy start: the first inbound event or the first settings read connects.
-  // Connecting in `apply` would race the settings page writing credentials.
+  // Lazy start: the first settings read connects. Subscribing in `apply` would
+  // race the Settings page writing the switch, and would also subscribe every
+  // time the plugin is merely loaded by a headless profile.
   ctx.effect(() => {
     void start().catch((error) => {
-      // Teardown disposes the socket, which rejects a pending handshake on
+      // Teardown disposes the streams, which settles a pending subscribe on
       // purpose; a shutting-down plugin must not record that as a failure.
       if (disposed) return;
-      lastStartError = error?.message ?? String(error);
+      lastStartError = explainStartFailure(error).message;
       log('error', `feishu-agent: start failed: ${lastStartError}`);
       void writeStatus({ phase: 'error', detail: lastStartError });
     });
@@ -845,51 +1263,65 @@ export function apply(ctx, config) {
       approvals?.dispose();
       await feishu?.dispose();
       await registry?.flush();
+      await accessStore.flush();
     };
   }, 'feishu-agent: bridge lifecycle');
 
-  // Apply credential changes made after boot.
+  // React to settings changes made after boot.
   //
-  // The long connection authenticates once with the app credentials, so a new
-  // App ID or secret only takes effect after the socket is reopened; other
-  // fields are read live and need nothing here.
+  // The account and the app binding belong to the Feishu connector, so nothing
+  // here can change them; what can change is this plugin's own switch, its CLI
+  // location and the access rules. Other fields are read live.
   ctx.inject(['settings'], (settingsCtx) => {
+    // Capture the service for the access routes: they write the allowlists
+    // through the very same mutation the Settings page's Save button uses.
+    settingsCtx.effect(() => {
+      settingsRef.current = settingsCtx.settings ?? null;
+      return () => {
+        settingsRef.current = null;
+      };
+    }, 'feishu-agent: settings service reference');
+
     settingsCtx.effect(() => {
       /**
-       * Reopen the connection when the credentials changed.
+       * Re-subscribe when the CLI location changed.
        *
-       * The settings event can arrive before this plugin's live config refs
-       * observe the write, so a single attempt can read empty credentials and
-       * give up — which would leave the bridge dead until the next restart.
-       * Retry briefly instead of relying on one event.
+       * The settings event can arrive before these live config refs observe the
+       * write, so a single reading can still show the old path; the comparison
+       * is therefore repeated briefly instead of trusting one event.
        *
        * @param {number} [attempt] - retry index.
        */
       const onUpdate = (attempt = 0) => {
         if (disposed) return;
-        const appId = credentialResolver(config.connection.appId.get());
-        const appSecret = credentialResolver(config.connection.appSecret.get());
-        if (!appId || !appSecret) {
+        // The global switch decides first: a switched-off bot must not subscribe
+        // whatever the CLI says. Re-check once on the next tick because the event
+        // can arrive before the live refs see the write.
+        reconcileSwitch();
+        const confirmTimer = setTimeout(reconcileSwitch, 250);
+        confirmTimer.unref?.();
+        if (!bridgeEnabled()) return;
+        const wanted = findExecutable(config.connection.binDir.get());
+        if (wanted === '') {
           if (attempt < 6) setTimeout(() => onUpdate(attempt + 1), 500).unref?.();
           return;
         }
-        const wanted = `${appId}\u0000${appSecret}`;
         // The settings service emits this event on the first describe after
-        // activation as well, with no credential change behind it. Tearing down
-        // an attempt that is already connecting with these credentials is what
-        // stranded the bridge in "connecting" forever, so leave it alone.
+        // activation as well, with no CLI change behind it. Tearing down an
+        // attempt that is already subscribing to the same executable is how the
+        // bridge used to be stranded in "connecting" forever, so leave it alone.
         if (connectPromise) {
-          if (wanted === pendingCredentials) return;
-          log('info', 'feishu-agent: credentials changed while connecting; restarting the long connection');
+          if (wanted === pendingExecutable) return;
+          log('info', 'feishu-agent: the CLI path changed while subscribing; restarting');
           void restartConnection();
           return;
         }
-        if (wanted === liveCredentials && feishu?.status.connected === true) return;
-        log('info', 'feishu-agent: credentials changed; reopening the long connection');
+        if (wanted === liveExecutable && feishu?.status.connected === true) return;
+        log('info', 'feishu-agent: CLI path changed; restarting the subscription');
         void restartConnection();
       };
       return settingsCtx.on('settings/document-updated', onUpdate);
-    }, 'feishu-agent: reconnect on settings change');
+    }, 'feishu-agent: resubscribe on settings change');
   });
 
   // Tell the model how to end a turn so the card can colour itself.
@@ -907,6 +1339,10 @@ export function apply(ctx, config) {
     check: checkPermissions,
     apply: applyPermissions,
     reconnect: reconnectBridge,
+    accessEvents: readAccessEvents,
+    allowAccessEvent,
+    dismissAccessEvent,
+    clearAccessEvents,
     log,
   });
 
@@ -921,6 +1357,7 @@ export function apply(ctx, config) {
     applyPermissions,
     conversations: () => conversations,
     registry: () => registry,
+    accessEvents: readAccessEvents,
   };
   ctx.effect(
     () => ctx.provide('feishuAgent', bridgeApi),
@@ -940,8 +1377,8 @@ function replyConvention() {
   return [
     '## 飞书卡片回复约定',
     '',
-    '你的回复会渲染在一张飞书卡片上。结论部分请直接写人能读懂的说明：',
-    '需要别人照着排查的路径、命令、表名、接口名等细节放进文件里，卡片上只留结论与关键证据摘要。',
+    '你的回复会原样渲染在一张飞书卡片上（与 DSH 会话里看到的一致），所以正文就按正常的回答来写：',
+    '需要别人照着排查的路径、命令、表名、接口名写在正文里即可；过长的清单、日志再考虑放进文件。',
     '',
     '在回复的最后，用一个 ```result 代码块给出结构化结论（这是卡片上色与摘要的唯一来源）：',
     '',
@@ -949,9 +1386,11 @@ function replyConvention() {
     '{"status":"success","summary":"一句话结论","advice":"可选的处理建议"}',
     '```',
     '',
+    '- `summary` 只用于卡片标题（一句话），`advice` 只在正文没写处理建议时补在结论后；正文本身不会被它们替换。',
     '- `status` 取 `success`（已定位并给出结论）、`partial`（有线索但未闭环）、`failed`（排查失败或无法处理）之一。',
     '- 没有把握时用 `partial`，不要为了好看写 `success`。',
-    '- 这个代码块不会显示在卡片正文里，正文写你正常的回答即可。',
+    '- 语言标记固定写 `result`：不要写成 ```json，也不要省略语言标记；用别的标记时插件摘不掉它，该 JSON 会出现在卡片正文里。',
+    '- 这个代码块只是卡片元数据，不会出现在卡片正文，也不会显示在 DSH 会话里；正文写你正常的回答即可。',
   ].join('\n');
 }
 

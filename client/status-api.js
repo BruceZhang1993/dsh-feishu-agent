@@ -205,3 +205,43 @@ export function applyPermissions(options = {}) {
 export function reconnectBridge(options = {}) {
   return requestApi('/reconnect', { timeoutMs: 30000, ...options, method: 'POST' });
 }
+
+/**
+ * Read the recent allowlist refusals.
+ * @param {object} [options] - request controls.
+ * @returns {Promise<object>} `GET /access/events` value.
+ */
+export function fetchAccessEvents(options = {}) {
+  return requestApi('/access/events', { ...options, method: 'GET' });
+}
+
+/**
+ * Allow one refused sender (and its chat) from the Settings page.
+ * @param {string} id - refusal row id.
+ * @param {object} [options] - request controls.
+ * @returns {Promise<object>} `POST /access/allow` value.
+ */
+export function allowAccessEvent(id, options = {}) {
+  const query = new URLSearchParams({ id: String(id ?? '') });
+  return requestApi(`/access/allow?${query.toString()}`, { timeoutMs: 20000, ...options, method: 'POST' });
+}
+
+/**
+ * Forget one refusal without allowing it.
+ * @param {string} id - refusal row id.
+ * @param {object} [options] - request controls.
+ * @returns {Promise<object>} `POST /access/dismiss` value.
+ */
+export function dismissAccessEvent(id, options = {}) {
+  const query = new URLSearchParams({ id: String(id ?? '') });
+  return requestApi(`/access/dismiss?${query.toString()}`, { ...options, method: 'POST' });
+}
+
+/**
+ * Forget every refusal.
+ * @param {object} [options] - request controls.
+ * @returns {Promise<object>} `POST /access/clear` value.
+ */
+export function clearAccessEvents(options = {}) {
+  return requestApi('/access/clear', { ...options, method: 'POST' });
+}

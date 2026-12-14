@@ -1,7 +1,7 @@
 {
   "name": "dsh-feishu-agent",
-  "version": "0.2.0",
-  "description": "Feishu (Lark) long-connection bridge for DeepSeek Harness: private chats and @-mentions start sessions, with live-updating CardKit progress cards, per-session workspace/model/thinking settings, customizable card templates, a live connection status and a one-click Feishu permission check in Settings.",
+  "version": "0.3.0",
+  "description": "Feishu (Lark) agent for DeepSeek Harness: private chats and @-mentions start sessions, with live-updating CardKit progress cards, per-session workspace/model/thinking settings and customizable card templates. It drives the official @deepseek-ai/dsh-feishu connector's lark-cli, so the account and the event subscription stay with that connector.",
   "type": "module",
   "license": "MIT",
   "author": "Bruce Zhang",
@@ -48,9 +48,6 @@
     "test": "node --test test/*.test.js",
     "check": "node --check index.js && node --check client/client.js",
     "check:template": "node tools/check-card-template.mjs"
-  },
-  "dependencies": {
-    "@larksuiteoapi/node-sdk": "^1.76.0"
   },
   "devDependencies": {
     "esbuild": "^0.25.12",

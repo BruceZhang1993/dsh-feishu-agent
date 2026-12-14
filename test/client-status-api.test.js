@@ -3,9 +3,13 @@ import test from 'node:test';
 
 import {
   ApiRequestError,
+  allowAccessEvent,
   apiBase,
   applyPermissions,
   checkPermissions,
+  clearAccessEvents,
+  dismissAccessEvent,
+  fetchAccessEvents,
   fetchStatus,
   reconnectBridge,
   requestApi,
@@ -193,11 +197,20 @@ test('the convenience wrappers address their own routes and methods', async () =
   await checkPermissions({ fetchImpl });
   await applyPermissions({ fetchImpl });
   await reconnectBridge({ fetchImpl });
+  await fetchAccessEvents({ fetchImpl });
+  await allowAccessEvent('group:oc_g:ou_a', { fetchImpl });
+  await dismissAccessEvent('p2p:oc_p:ou_a', { fetchImpl });
+  await clearAccessEvents({ fetchImpl });
 
   assert.deepEqual(calls, [
     { url: '/api/feishu-agent/status', method: 'GET' },
     { url: '/api/feishu-agent/permissions/check', method: 'POST' },
     { url: '/api/feishu-agent/permissions/apply', method: 'POST' },
     { url: '/api/feishu-agent/reconnect', method: 'POST' },
+    { url: '/api/feishu-agent/access/events', method: 'GET' },
+    // The row id carries colons, so it has to survive the query string intact.
+    { url: '/api/feishu-agent/access/allow?id=group%3Aoc_g%3Aou_a', method: 'POST' },
+    { url: '/api/feishu-agent/access/dismiss?id=p2p%3Aoc_p%3Aou_a', method: 'POST' },
+    { url: '/api/feishu-agent/access/clear', method: 'POST' },
   ]);
 });

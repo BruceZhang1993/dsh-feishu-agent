@@ -59,6 +59,51 @@ test('a turn starts blue and ends green on a success result block', () => {
   assert.equal(view.finalText.includes('```result'), false);
 });
 
+test('the card body is the answer verbatim, and the result block only annotates it', () => {
+  const answer = '回调超时，因为网关把 connect 超时设成了 1s。\n\n```sql\nselect * from orders where id = 1;\n```\n\n建议把超时调到 10s。';
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  view.applyAssistantMessage({
+    message: {
+      content: [{
+        type: 'text',
+        text: ['', answer, '', '```result', '{"status":"success","summary":"网关超时太短","advice":"建议把超时调到 10s。"}', '```'].join('\n'),
+      }],
+    },
+  });
+  view.finish({ kind: 'completed' });
+
+  // The answer reaches the card untouched: same prose, same code, same order.
+  assert.equal(view.resultMarkdown(), answer);
+  // The summary still titles the card, it just no longer replaces the body.
+  assert.equal(view.headline, '网关超时太短');
+  // The advice was already in the prose, so it must not be printed twice.
+  assert.equal(view.resultMarkdown().match(/建议把超时调到 10s/g).length, 1);
+  // The conclusion is rendered inline, not folded.
+  const card = renderCard(view, defaultTemplate(), CARD_CONFIG);
+  const result = card.body.elements.filter((element) => String(element.element_id).startsWith('result'));
+  assert.equal(result.length, 1);
+  assert.equal(result[0].tag, 'markdown');
+  assert.equal(result[0].content, answer);
+});
+
+test('advice the answer never states is appended under the conclusion', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  view.applyAssistantMessage({
+    message: { content: [{ type: 'text', text: '我看到回调没到，日志里只有 connect 重置。\n\n```result\n{"status":"partial","summary":"连接被重置","advice":"抓一下网关侧的包"}\n```' }] },
+  });
+  view.finish({ kind: 'completed' });
+  assert.equal(view.resultMarkdown(), '我看到回调没到，日志里只有 connect 重置。\n\n**处理建议**\n抓一下网关侧的包');
+});
+
+test('a result block with no answer text still yields a card body', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  view.applyAssistantMessage({
+    message: { content: [{ type: 'text', text: '```result\n{"status":"success","summary":"一切正常"}\n```' }] },
+  });
+  view.finish({ kind: 'completed' });
+  assert.equal(view.resultMarkdown(), '一切正常');
+});
+
 test('result status drives the header colour, not the turn outcome', () => {
   const view = new TurnView({ sessionId: 's1', requestText: 'q' });
   view.applyAssistantMessage({ message: { content: [{ type: 'text', text: '```result\n{"status":"partial"}\n```' }] } });
@@ -109,6 +154,37 @@ test('PTC sub-dispatches nest under their run_code parent', () => {
   const model = view.toModel(CARD_CONFIG);
   assert.match(model.toolsMarkdown, /📦 \*\*run_code\*\*/);
   assert.match(model.toolsMarkdown, /└ ✅ bash/);
+});
+
+test('a progress step reports the call intent, not the tool result', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  view.applyToolCall({
+    callId: 'c1',
+    name: 'run_code',
+    arguments: JSON.stringify({ description: '查商户审核驳回原因', code: 'const rows = 1;' }),
+  });
+  view.applyToolResult({
+    message: {
+      toolCallId: 'c1',
+      isError: false,
+      content: [{ type: 'text', text: '=== results [] === progress [] {"merchant_no":"829005812021423","err":"商户审核驳回"}' }],
+    },
+  });
+
+  const model = view.toModel(CARD_CONFIG);
+  // The row says what the call was for and keeps it once the call settles.
+  assert.equal(model.progressMarkdown, '✅ 调用 run_code · 查商户审核驳回原因');
+  // The raw output must not leak into the step list...
+  assert.equal(model.progressMarkdown.includes('=== results'), false);
+  // ...but it still reaches the collapsed tools panel.
+  assert.match(model.toolsMarkdown, /=== results/);
+});
+
+test('a progress step without a description stays a bare label', () => {
+  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
+  view.applyToolCall({ callId: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'ls -la' }) });
+  view.applyToolResult({ message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'a\nb' }] } });
+  assert.equal(view.toModel(CARD_CONFIG).progressMarkdown, '✅ 调用 bash');
 });
 
 test('the running card shows one current-operation line', () => {
@@ -210,21 +286,25 @@ test('turning the panels off removes them from the model', () => {
   assert.equal(model.toolsMarkdown, '');
 });
 
-test('the conclusion folds code blocks unless the setting turns folding off', () => {
-  const view = new TurnView({ sessionId: 's1', requestText: 'q' });
-  view.finalText = '结论\n```js\nconst a = 1;\n```';
-  view.finish({ kind: 'completed' });
-
-  const folded = renderCard(view, defaultTemplate(), CARD_CONFIG);
+test('only a card-only conclusion folds its code; an answer stays inline', () => {
+  // Template-authored conclusion: no answer text behind it, so folding applies.
+  const cardOnly = new TurnView({ sessionId: 's1', requestText: 'q' });
+  cardOnly.resultMarkdown = () => '**结论**\n```js\nconst a = 1;\n```';
+  const folded = renderCard(cardOnly, defaultTemplate(), CARD_CONFIG);
   const panel = folded.body.elements.find((element) => element.element_id === 'result_code_1');
   assert.equal(panel.tag, 'collapsible_panel');
   assert.equal(panel.expanded, false);
   assert.match(panel.header.title.content, /javascript/);
+  const noFold = renderCard(cardOnly, defaultTemplate(), { ...CARD_CONFIG, foldCodeBlocks: { get: () => false } });
+  assert.equal(noFold.body.elements.some((element) => element.tag === 'collapsible_panel'), false);
 
-  const inline = renderCard(view, defaultTemplate(), { ...CARD_CONFIG, foldCodeBlocks: { get: () => false } });
+  // An actual answer is the transcript's own text, so nothing is folded there.
+  const answer = new TurnView({ sessionId: 's1', requestText: 'q' });
+  answer.finalText = '结论\n```js\nconst a = 1;\n```';
+  answer.finish({ kind: 'completed' });
+  const inline = renderCard(answer, defaultTemplate(), CARD_CONFIG);
   assert.equal(inline.body.elements.some((element) => element.tag === 'collapsible_panel'), false);
-  const result = inline.body.elements.find((element) => element.element_id === 'result');
-  assert.match(result.content, /```js/);
+  assert.match(inline.body.elements.find((element) => element.element_id === 'result').content, /```js/);
 });
 
 test('renderCard emits a 2.0 document under the size ceiling', () => {

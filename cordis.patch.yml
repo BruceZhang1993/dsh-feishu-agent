@@ -4,9 +4,14 @@
 # Settings page writes user-visible values straight back into this row's
 # `config` through the ordinary settings path.
 #
-# Required to connect at all: `appId` + `appSecret`. They may also be supplied
-# through the credentials store, which keeps the secret out of this file — set
-# them from Settings → Feishu instead of typing them here.
+# There is no credential here on purpose. The Feishu connection belongs to the
+# official `@deepseek-ai/dsh-feishu` connector, which owns `lark-cli`, the app
+# the account is linked to, and the single event bus Feishu allows per app; this
+# plugin attaches to that bus. Install the connector alongside this one and
+# connect the account on its plugin page.
+#
+# `connection.binDir` is only needed when this Host has several `lark-cli`
+# installations and the bridge must use a specific one.
 - insert:
     - id: feishu-agent
       name: dsh-feishu-agent

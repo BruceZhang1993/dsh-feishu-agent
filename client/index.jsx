@@ -20,8 +20,12 @@ import { FEISHU_LOGO_DATA_URI } from './feishu-logo.js';
 import { buildSaveOps } from './save-ops.js';
 import {
   ApiRequestError,
+  allowAccessEvent,
   applyPermissions,
   checkPermissions,
+  clearAccessEvents,
+  dismissAccessEvent,
+  fetchAccessEvents,
   fetchStatus,
   reconnectBridge,
 } from './status-api.js';
@@ -31,7 +35,14 @@ import {
   buildCardAgentPrompt,
   starterTemplateJson,
 } from '../lib/card/guide.js';
-import { maskAppId, requirementsFor, scopeConsoleUrl } from '../lib/permissions.js';
+import {
+  PROVISION_CALLBACKS,
+  PROVISION_EVENTS,
+  PROVISION_SCOPES,
+  maskAppId,
+  requirementsFor,
+  scopeConsoleUrl,
+} from '../lib/permissions.js';
 import { validateCardTemplate } from '../lib/card/validate.js';
 
 const h = React.createElement;
@@ -46,25 +57,45 @@ const EN = {
   description:
     'Connect Feishu over the long connection. Private chats and group @-mentions start sessions; every request gets a live progress card. Check the connection and Feishu permissions right here.',
   connection: 'Connection',
-  appId: 'App ID',
-  appIdHint: 'From Feishu Open Platform → Credentials. `env:FEISHU_APP_ID` reads the environment.',
-  appSecret: 'App secret',
-  appSecretHint: 'Leave blank to keep the stored secret. Set it to replace, or clear it explicitly.',
-  appSecretStored: 'A secret is stored.',
-  appSecretClear: 'Clear stored secret',
-  domain: 'Domain',
+  botEnabled: 'Feishu bot',
+  botEnabledHint:
+    'Global switch. Turned off, the bridge closes its long connection and stops receiving or answering Feishu messages; this page and the stored credentials keep working. Saving applies it immediately.',
+  binDir: 'lark-cli directory',
+  binDirHint:
+    'Absolute directory holding lark-cli. Leave empty to use the installation the Feishu connector manages; set it only when this Host has several and the bridge must use a specific one.',
+  accountSourceTitle: 'Where the account comes from',
+  accountSourceBody:
+    'The Feishu connection belongs to the official @deepseek-ai/dsh-feishu connector: it owns lark-cli, the app the account is linked to, and the single event bus Feishu allows per app. This plugin only decides whether to attach to that bus, so there are no App ID or secret fields here. Install the connector and connect the account on its plugin page; this page then shows the live state.',
+  accountSourceOpen: 'Open the Feishu connector',
   domainFeishu: 'Feishu (China)',
   domainLark: 'Lark (international)',
-  logLevel: 'SDK log level',
   debug: 'Log every event',
   access: 'Access',
   mode: 'Who may trigger',
+  accessEventsHint:
+    'Messages refused by the allowlist are listed here for a while: one click adds the sender (and, for a group, the chat) to the lists below and saves them. Nobody in the group sees anything.',
+  accessEventsEmpty: 'No refused messages yet. They appear here as soon as someone the allowlist blocks tries to reach the bot.',
+  accessEventsRefresh: 'Refresh',
+  accessEventsClear: 'Clear all',
+  accessEventsUnavailable: 'This Host does not serve the Settings web API, so refusals cannot be listed here.',
+  accessEventsOnlyAllowlist: 'Records appear here while "who may trigger" is set to the allowlist. With open access nobody is refused.',
+  accessEventGroup: 'Group',
+  accessEventP2p: 'Direct',
+  accessEventCount: '{count} times',
+  accessEventChat: 'Chat',
+  accessEventReasonChat: 'the chat is not in the allowed group chats',
+  accessEventReasonSender: 'the sender is not in the allowed users',
+  accessEventReasonUser: 'the sender is not in the allowed users',
+  accessAllow: 'Allow',
+  accessDismiss: 'Dismiss',
+  accessAllowed: 'Added to the allowlist and saved. The next message from them goes through.',
+  accessAllowAlready: 'Already allowed; the record was simply removed.',
   modeOpen: 'Anyone who can reach the bot',
   modeAllowlist: 'Only the listed users and chats',
   allowUsers: 'Allowed users',
-  allowUsersHint: 'One open_id per line (ou_…). `feishu:` prefix is accepted.',
+  allowUsersHint: 'One open_id per line (ou_…). `feishu:` prefix is accepted. Everyone who talks to the bot must be here, including senders in a listed group.',
   allowChats: 'Allowed group chats',
-  allowChatsHint: 'One chat id per line (oc_…). A listed chat admits every member.',
+  allowChatsHint: 'One chat id per line (oc_…). A listed group only works for users who are also in the allowed-users list.',
   requireMention: 'Only react to group @-mentions',
   session: 'New session defaults',
   workspace: 'Workspace',
@@ -92,11 +123,14 @@ const EN = {
   busyReject: 'Reject and tell the user',
   agentPromptSection: 'Feishu-only prompt',
   agentPrompt: 'Extra instructions',
+  agentPromptGlobal: 'Global prompt',
   agentPromptHint: 'Appended only to Agents this plugin creates, never to other DSH sessions. Edits apply to the next turn. Use it for calling conventions.',
+  agentPromptOverride: 'Replace the built-in DSH system prompt',
+  agentPromptOverrideHint: 'On, the text above replaces the DSH persona and base instructions for Agents this plugin creates. Tool usage instructions are always kept — including the PTC run_code SDK and MCP instructions — along with file-reference guidance, the Feishu conversation context and the card reply convention. Off, it is appended as before. Empty text always falls back to appending.',
   card: 'Card',
   showTools: 'Show the tool-call panel',
   showThinking: 'Show the thinking panel',
-  foldCodeBlocks: 'Fold code blocks in the conclusion',
+  foldCodeBlocks: 'Fold code blocks in a card-only conclusion',
   toolsExpanded: 'Open the tool panel expanded',
   thinkingExpanded: 'Open the thinking panel expanded',
   thinkingMaxChars: 'Thinking characters kept',
@@ -187,11 +221,16 @@ const EN = {
   statusReconnecting: 'Reconnecting',
   statusDisconnected: 'Disconnected',
   statusError: 'Error',
-  statusUnconfigured: 'Not configured',
+  statusNoCli: 'lark-cli not found',
+  statusSignedOut: 'Account not connected',
+  statusBusTaken: 'Event bus taken by another process',
+  statusDisabled: 'Switched off',
+  statusDisabledHint: 'The global switch is off. Turn it on above and save to resume receiving Feishu messages.',
   statusDetail: 'Detail',
   statusAppId: 'App',
   statusDomain: 'Domain',
   statusBot: 'Bot',
+  statusCli: 'CLI',
   statusLastEvent: 'Last event',
   statusConversations: 'Conversations',
   statusVersion: 'Version',
@@ -226,7 +265,7 @@ const EN = {
   permissionsApplyOverLimit: 'The per-version approval quota is exhausted; enable the scope in the developer console.',
   permissionsApplySuperScope: 'This is a high-sensitivity scope; enable it in the developer console.',
   permissionsFailed: 'The permission operation failed.',
-  permissionsNotConfigured: 'Fill in the credentials and save them before checking permissions.',
+  permissionsNotConfigured: 'The Feishu connector has no connected account yet. Connect one on its plugin page, then check again.',
   permissionsUnavailable: 'Cannot check permissions: this Host does not serve the Settings page web API.',
   permissionsCheckedAt: 'Checked at',
   permissionsPendingScopes: 'Waiting for approval',
@@ -249,25 +288,45 @@ const ZH = {
   description:
     '通过长连接接入飞书。私聊与群聊 @ 都会开启会话，每条请求得到一张实时更新的进度卡片；这里可以查看连接状态并校验飞书权限。',
   connection: '连接',
-  appId: 'App ID',
-  appIdHint: '在飞书开放平台 → 凭证与基础信息 查看。填 `env:FEISHU_APP_ID` 表示读环境变量。',
-  appSecret: 'App Secret',
-  appSecretHint: '留空表示保持已保存的密钥；填写则替换，清空需显式操作。',
-  appSecretStored: '已保存密钥。',
-  appSecretClear: '清除已保存的密钥',
-  domain: '域名',
+  botEnabled: '启用飞书机器人',
+  botEnabledHint:
+    '全局开关。关闭后插件会断开飞书长连接，不再接收或回复任何消息；设置页与已保存的凭据仍然可用。保存后立即生效。',
+  binDir: 'lark-cli 目录',
+  binDirHint:
+    '存放 lark-cli 可执行文件的绝对目录。留空表示使用飞书连接器管理的那一份；只有本机存在多个安装、必须指定某一个时才需要填。',
+  accountSourceTitle: '账号来自哪里',
+  accountSourceBody:
+    '飞书连接由官方 @deepseek-ai/dsh-feishu 连接器负责：它管理 lark-cli、账号绑定的应用，以及飞书允许的每个应用唯一的那个事件总线。本插件只决定要不要接上那条总线，所以这里没有 App ID / Secret 输入框。在连接器的插件页安装并连接账号后，本页会显示实时状态。',
+  accountSourceOpen: '打开飞书连接器',
   domainFeishu: '飞书（中国）',
   domainLark: 'Lark（国际）',
-  logLevel: 'SDK 日志级别',
   debug: '记录每个事件',
   access: '访问控制',
   mode: '谁可以触发',
+  accessEventsHint:
+    '白名单挡回的消息会临时记在这里：点一下就把这个人（群聊还会把群）加进下面的名单并保存，群里的人看不到任何提示。',
+  accessEventsEmpty: '还没有被挡回的记录。有人被白名单拦住时，这里会立刻出现一条。',
+  accessEventsRefresh: '刷新',
+  accessEventsClear: '全部清空',
+  accessEventsUnavailable: '当前 Host 没有提供设置网页接口，这里读不到被挡回的记录。',
+  accessEventsOnlyAllowlist: '只有「仅白名单」模式才会记录被挡回的消息；开放模式下没人会被拒绝。',
+  accessEventGroup: '群聊',
+  accessEventP2p: '私聊',
+  accessEventCount: '第 {count} 次',
+  accessEventChat: '群',
+  accessEventReasonChat: '群不在允许的群里',
+  accessEventReasonSender: '发消息的人不在允许的用户里',
+  accessEventReasonUser: '发消息的人不在允许的用户里',
+  accessAllow: '加入白名单',
+  accessDismiss: '忽略',
+  accessAllowed: '已加入白名单并保存，他下一条消息就能正常触发。',
+  accessAllowAlready: '本来就在白名单里，已把这条记录清掉。',
   modeOpen: '任何能用机器人的人',
   modeAllowlist: '仅白名单中的用户与群',
   allowUsers: '允许的用户',
-  allowUsersHint: '每行一个 open_id（ou_…），也接受 `feishu:` 前缀。',
+  allowUsersHint: '每行一个 open_id（ou_…），也接受 `feishu:` 前缀。所有和机器人对话的人都要列在这里，包括白名单群里 @ 机器人的成员。',
   allowChats: '允许的群',
-  allowChatsHint: '每行一个 chat_id（oc_…）。列入的群对所有成员开放。',
+  allowChatsHint: '每行一个 chat_id（oc_…）。列入的群只对同时在「允许的用户」里的成员生效。',
   requireMention: '群里只响应 @ 机器人',
   session: '新会话默认值',
   workspace: '工作区',
@@ -294,11 +353,14 @@ const ZH = {
   busyReject: '拒收并提示',
   agentPromptSection: '仅飞书 Agent 启用',
   agentPrompt: '附加提示词',
+  agentPromptGlobal: '全局提示词',
   agentPromptHint: '只注入到本插件创建的 Agent，不会影响 DSH 其他会话；修改后下一轮生效。适合写调用约定。',
+  agentPromptOverride: '替换 DSH 内置系统提示词',
+  agentPromptOverrideHint: '勾选后，上面的文本会替换本插件创建的 Agent 的 DSH 人格与基础指令。工具使用说明始终保留——包括 PTC 的 run_code SDK 和 MCP 服务器说明——文件引用规范、飞书会话上下文和卡片回复约定也会附加。不勾选则与原来一样追加；留空时自动回到附加模式。',
   card: '卡片',
   showTools: '显示工具调用面板',
   showThinking: '显示思考摘要面板',
-  foldCodeBlocks: '代码块折叠显示',
+  foldCodeBlocks: '代码块折叠（仅卡片独占结论）',
   toolsExpanded: '工具面板默认展开',
   thinkingExpanded: '思考面板默认展开',
   thinkingMaxChars: '保留的思考字符数',
@@ -387,11 +449,16 @@ const ZH = {
   statusReconnecting: '重连中',
   statusDisconnected: '未连接',
   statusError: '异常',
-  statusUnconfigured: '未配置',
+  statusNoCli: '未找到 lark-cli',
+  statusSignedOut: '账号未连接',
+  statusBusTaken: '事件总线被其他进程占用',
+  statusDisabled: '已关闭',
+  statusDisabledHint: '全局开关已关闭。打开上方开关并保存后，机器人会重新连接飞书。',
   statusDetail: '详情',
   statusAppId: '应用',
   statusDomain: '域名',
   statusBot: '机器人',
+  statusCli: 'CLI',
   statusLastEvent: '最近事件',
   statusConversations: '会话数',
   statusVersion: '版本',
@@ -425,7 +492,7 @@ const ZH = {
   permissionsApplyOverLimit: '该应用版本的审批配额已用完，请在开发者后台开通。',
   permissionsApplySuperScope: '这是高敏感权限，只能在开发者后台开通。',
   permissionsFailed: '权限操作失败。',
-  permissionsNotConfigured: '请先填写凭据并保存，再校验权限。',
+  permissionsNotConfigured: '飞书连接器还没有已连接的账号。去它的插件页连接后重新校验。',
   permissionsUnavailable: '无法校验（宿主未提供设置页 Web API）。',
   permissionsCheckedAt: '校验时间',
   permissionsPendingScopes: '等待审批',
@@ -509,24 +576,33 @@ const helpPanelStyle = {
 /** How often the connection card refreshes itself, in milliseconds. */
 const STATUS_POLL_INTERVAL_MS = 5000;
 
-/** Locale key of each bridge phase reported by `GET /status`. */
+/**
+ * Locale key of each bridge phase reported by `GET /status`.
+ *
+ * The phases are ordered by what the user has to do next: install the CLI,
+ * connect an account, stop a competing consumer, or nothing at all. They are
+ * named after the CLI and its bus because that is what the bridge now attaches
+ * to; there is no socket of its own to report on.
+ */
 const STATUS_PHASE_KEYS = {
   connected: 'statusConnected',
   connecting: 'statusConnecting',
-  reconnecting: 'statusReconnecting',
-  disconnected: 'statusDisconnected',
+  'no-cli': 'statusNoCli',
+  'signed-out': 'statusSignedOut',
+  'bus-taken': 'statusBusTaken',
   error: 'statusError',
-  unconfigured: 'statusUnconfigured',
+  disabled: 'statusDisabled',
 };
 
 /** Dot colour of each bridge phase. */
 const STATUS_PHASE_COLORS = {
   connected: 'var(--dsw-alias-state-success-primary)',
   connecting: 'var(--dsw-alias-state-warn-primary)',
-  reconnecting: 'var(--dsw-alias-state-warn-primary)',
-  disconnected: 'var(--dsw-alias-state-idle-primary)',
+  'no-cli': 'var(--dsw-alias-state-warn-primary)',
+  'signed-out': 'var(--dsw-alias-state-warn-primary)',
+  'bus-taken': 'var(--dsw-alias-state-error-primary)',
   error: 'var(--dsw-alias-state-error-primary)',
-  unconfigured: 'var(--dsw-alias-label-secondary)',
+  disabled: 'var(--dsw-alias-label-secondary)',
 };
 
 /** Locale key of each requirement, keyed the same way `lib/permissions.js` does. */
@@ -754,6 +830,7 @@ function permissionsFailureOf(cause) {
     ? requestError.details
     : null;
   const feishuCode = details !== null && Number.isFinite(Number(details.feishuCode)) ? Number(details.feishuCode) : null;
+  if (code === 'no-cli') return { kind: 'not-configured', code, message, feishuCode: null };
   if (code === 'not-configured') return { kind: 'not-configured', code, message, feishuCode: null };
   if (code === 'apply-failed' || code === 'feishu-error') return { kind: 'feishu', code, message, feishuCode };
   return { kind: 'failed', code, message, feishuCode: null };
@@ -1171,7 +1248,8 @@ function createStore(initial) {
  * Both are optional faces of the Client assembly: a deployment without them
  * still renders the page, with each selector degrading to a text field. A load
  * failure is surfaced in the snapshot rather than thrown, so one unavailable
- * catalog cannot blank the whole page.
+ * catalog cannot blank the whole page. Since DSH 0.2.3-alpha.3 the model
+ * catalog lives under the `models` Remote namespace (`models.catalog()`).
  *
  * @param {{ remote?: object }} ctx - client context.
  * @returns {{ store: object, load: () => Promise<void>, snapshot: () => object }} catalog controller.
@@ -1212,7 +1290,7 @@ function createCatalog({ models, presets }) {
     if (inflight) return inflight;
     if (store.getSnapshot().status === 'ready') return Promise.resolve();
     store.set({ ...store.getSnapshot(), status: 'loading', error: null });
-    inflight = Promise.all([call('models', 'modelCatalog'), call('presets', 'list')])
+    inflight = Promise.all([call('models', 'catalog'), call('presets', 'list')])
       .then(([modelsResult, presetsResult]) => {
         const failures = [modelsResult, presetsResult].filter((entry) => !entry.ok).map((entry) => entry.reason);
         store.set({
@@ -1269,11 +1347,10 @@ class PageBoundary extends React.Component {
  * @param {object} props - card props.
  * @param {(key: string) => string} props.t - locale lookup.
  * @param {number} props.refreshToken - bumped by the page after a successful save.
- * @param {string} props.formAppId - app id in the form, used before the first status arrives.
- * @param {string} props.formDomain - domain in the form, used before the first status arrives.
+ * @param {(status: object|null) => void} [props.onStatus] - called with each status snapshot.
  * @returns {object} React element.
  */
-function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
+function BridgeStatusCard({ t, refreshToken, onStatus }) {
   const [status, setStatus] = React.useState(null);
   const [failure, setFailure] = React.useState(null);
   const [loading, setLoading] = React.useState(false);
@@ -1284,6 +1361,12 @@ function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
   React.useEffect(() => () => {
     disposed.current = true;
   }, []);
+
+  // Publish the snapshot to the page: whether a usable app exists decides
+  // whether one-click creation is offered at all.
+  React.useEffect(() => {
+    if (typeof onStatus === 'function') onStatus(status);
+  }, [status, onStatus]);
 
   const load = React.useCallback(async () => {
     if (inflight.current) return;
@@ -1358,27 +1441,34 @@ function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
       : 'var(--dsw-alias-state-error-primary)'
     : STATUS_PHASE_COLORS[phase] ?? 'var(--dsw-alias-label-secondary)';
 
-  const hostedAppId = status !== null && typeof status.appId === 'string' ? status.appId : '';
-  const appIdText = maskDisplayAppId(hostedAppId !== '' ? hostedAppId : formAppId) || '—';
-  const hostedDomain = status !== null && typeof status.domain === 'string' && status.domain !== '' ? status.domain : '';
-  const domainText = (hostedDomain !== '' ? hostedDomain : String(formDomain ?? 'feishu')) === 'lark'
+  const appIdText = maskDisplayAppId(status !== null && typeof status.appId === 'string' ? status.appId : '') || '—';
+  // The account's brand, not a setting of this plugin: the connector's app is
+  // bound to one open platform, and that is what the snapshot reports.
+  const brandText = status !== null && typeof status.brand === 'string' && status.brand === 'lark'
     ? t('domainLark')
     : t('domainFeishu');
+  const cliPath = status !== null && typeof status.cliPath === 'string' && status.cliPath !== '' ? status.cliPath : '';
+  const hintText = status !== null && typeof status.hint === 'string' ? status.hint : '';
   const botName = status !== null && typeof status.botName === 'string' ? status.botName : '';
   const lastEventText = status !== null && typeof status.lastEventAt === 'number' && status.lastEventAt > 0
     ? formatTimestamp(status.lastEventAt) || t('statusNever')
     : t('statusNever');
   const conversationsText = status !== null && Number.isFinite(status.conversations) ? String(status.conversations) : '—';
   const versionText = status !== null && typeof status.version === 'string' && status.version !== '' ? status.version : '—';
-  const detailText = status !== null && (status.phase === 'error' || status.phase === 'disconnected') && typeof status.detail === 'string'
-    ? status.detail
-    : '';
+  const detailText = status !== null && status.phase === 'disabled'
+    ? t('statusDisabledHint')
+    : status !== null
+      && (status.phase === 'error' || status.phase === 'bus-taken' || status.phase === 'no-cli' || status.phase === 'signed-out')
+      && typeof status.detail === 'string'
+      ? status.detail
+      : '';
 
   const meta = [
     { key: 'app', label: t('statusAppId'), value: appIdText, mono: true },
-    { key: 'domain', label: t('statusDomain'), value: domainText, mono: false },
+    { key: 'domain', label: t('statusDomain'), value: brandText, mono: false },
   ];
   if (botName !== '') meta.push({ key: 'bot', label: t('statusBot'), value: botName, mono: false });
+  if (cliPath !== '') meta.push({ key: 'cli', label: t('statusCli'), value: cliPath, mono: true });
   meta.push(
     { key: 'lastEvent', label: t('statusLastEvent'), value: lastEventText, mono: false },
     { key: 'conversations', label: t('statusConversations'), value: conversationsText, mono: true },
@@ -1390,7 +1480,8 @@ function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
     : failure.unavailable
       ? t('statusUnavailable')
       : (t('statusLoadFailed') + ' ' + (failure.message !== '' ? failure.message : '')).trim();
-  const reconnectDisabled = reconnecting || status === null || status.phase === 'unconfigured' || status.phase === 'connecting';
+  const reconnectDisabled = reconnecting || status === null
+    || status.phase === 'connecting' || status.phase === 'disabled';
 
   return h(
     'div',
@@ -1418,6 +1509,9 @@ function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
           failureText,
         )
       : null,
+    // The bus-taken and missing-scope cases come with a hint: the failure text
+    // alone says what broke, not what to do about it.
+    hintText !== '' ? h('div', { style: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' } }, hintText) : null,
     detailText !== ''
       ? h('div', { style: permissionDetailStyle }, t('statusDetail') + ' · ' + detailText)
       : null,
@@ -1455,6 +1549,62 @@ function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
           style: { ...secondaryButtonStyle, opacity: reconnectDisabled ? 0.6 : 1, cursor: reconnectDisabled ? 'not-allowed' : 'pointer' },
         },
         reconnecting ? t('statusReconnecting') : t('statusReconnect'),
+      ),
+    ),
+  );
+}
+
+/**
+ * Where the Feishu account comes from, explained next to the status card.
+ *
+ * The connection is not configured on this page any more: `lark-cli` owns the
+ * account, the app binding and the single event bus Feishu allows per app, and
+ * the official `@deepseek-ai/dsh-feishu` plugin owns `lark-cli`. This block says
+ * where to go instead of offering fields that would only conflict with it.
+ *
+ * @param {object} props - block props.
+ * @param {(key: string) => string} props.t - locale lookup.
+ * @returns {object} React element.
+ */
+function AccountSourceNote({ t }) {
+  return h(
+    'div',
+    {
+      'data-feishu-account-source': '1',
+      style: {
+        ...statusCardStyle,
+        gap: 6,
+        marginBottom: 12,
+        background: 'var(--dsw-alias-bg-secondary)',
+      },
+    },
+    h(
+      'div',
+      { style: { fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+      t('accountSourceTitle'),
+    ),
+    h(
+      'div',
+      { style: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' } },
+      t('accountSourceBody'),
+    ),
+    h(
+      'div',
+      { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+      h(
+        'button',
+        {
+          type: 'button',
+          style: { ...secondaryButtonStyle, cursor: 'pointer' },
+          onClick: () => {
+            try {
+              pluginActions.openPluginsPage?.('@deepseek-ai/dsh-feishu');
+            } catch {
+              /* a Host without the plugin page simply leaves the text above */
+            }
+          },
+        },
+        t('accountSourceOpen'),
       ),
     ),
   );
@@ -1755,6 +1905,274 @@ function PermissionsPanel({ t, features }) {
   );
 }
 
+/** How often the refusal list refreshes while the Access section is open. */
+const ACCESS_EVENT_POLL_MS = 8000;
+
+/**
+ * Recent allowlist refusals, with a one-click allow.
+ *
+ * In `allowlist` mode a refused message is dropped silently, which is the right
+ * answer for the room but leaves the administrator with nothing to click. This
+ * panel lists who tried, where, and which list refused them, and adds the
+ * missing entry to the live configuration through the Host — the same write the
+ * Save button performs, so the bridge sees it immediately and it survives a
+ * restart.
+ *
+ * @param {object} props - panel props.
+ * @param {(key: string) => string} props.t - locale lookup.
+ * @param {'open'|'allowlist'} props.mode - current access mode in the form.
+ * @param {(allowed: object) => void} [props.onAllowed] - called after a successful allow.
+ * @returns {object|null} React element.
+ */
+function AccessEventsPanel({ t, mode, onAllowed }) {
+  const [events, setEvents] = React.useState(null);
+  const [failure, setFailure] = React.useState('');
+  const [busy, setBusy] = React.useState('');
+  const [flash, setFlash] = React.useState('');
+  const disposed = React.useRef(false);
+  const inflight = React.useRef(false);
+
+  React.useEffect(() => () => {
+    disposed.current = true;
+  }, []);
+
+  const load = React.useCallback(async () => {
+    if (inflight.current) return;
+    inflight.current = true;
+    try {
+      const value = await fetchAccessEvents();
+      if (disposed.current) return;
+      setEvents(Array.isArray(value?.events) ? value.events : []);
+      setFailure('');
+    } catch (cause) {
+      if (disposed.current) return;
+      // A Host without the Settings API cannot answer this route at all; that
+      // is a neutral "unavailable" note, not an error to chase.
+      const unavailable = cause instanceof ApiRequestError && cause.status === 404;
+      setFailure(unavailable ? t('accessEventsUnavailable') : cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      inflight.current = false;
+    }
+  }, []);
+
+  // Only the allowlist mode records refusals, so only that mode asks the Host.
+  // Polling in open mode would be pure noise on a page that says "nobody is
+  // refused here" and would keep a hidden tab talking to the Host.
+  const watching = mode === 'allowlist';
+  React.useEffect(() => {
+    if (!watching) return undefined;
+    void load();
+    const timer = setInterval(() => load(), ACCESS_EVENT_POLL_MS);
+    return () => clearInterval(timer);
+  }, [load, watching]);
+
+  /**
+   * Run one action against a row and refresh the list from the answer.
+   * @param {string} rowId - refusal row id.
+   * @param {'allow'|'dismiss'} action - what to do.
+   * @returns {Promise<void>}
+   */
+  const act = async (rowId, action) => {
+    if (busy !== '') return;
+    setBusy(rowId);
+    setFlash('');
+    try {
+      const value = action === 'allow' ? await allowAccessEvent(rowId) : await dismissAccessEvent(rowId);
+      if (disposed.current) return;
+      setEvents(Array.isArray(value?.events) ? value.events : []);
+      setFailure('');
+      if (action === 'allow') {
+        setFlash(value?.allowed?.alreadyPresent === true ? t('accessAllowAlready') : t('accessAllowed'));
+        if (typeof onAllowed === 'function') onAllowed(value?.allowed ?? {});
+      }
+    } catch (cause) {
+      if (disposed.current) return;
+      setFailure(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (!disposed.current) setBusy('');
+    }
+  };
+
+  const onClear = async () => {
+    if (busy !== '') return;
+    setBusy('*');
+    setFlash('');
+    try {
+      await clearAccessEvents();
+      if (!disposed.current) {
+        setEvents([]);
+        setFailure('');
+      }
+    } catch (cause) {
+      if (!disposed.current) setFailure(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (!disposed.current) setBusy('');
+    }
+  };
+
+  const rows = Array.isArray(events) ? events : null;
+  const allowlistOff = mode !== 'allowlist';
+
+  const head = h(
+    'div',
+    { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 } },
+    h(
+      'div',
+      { style: { flex: 1, fontSize: 12, color: 'var(--dsw-alias-label-secondary)', lineHeight: '18px' } },
+      t('accessEventsHint'),
+    ),
+    h(
+      'button',
+      { type: 'button', disabled: busy !== '' || rows === null || rows.length === 0, onClick: onClear, style: { ...secondaryButtonStyle, opacity: busy !== '' ? 0.6 : 1 } },
+      t('accessEventsClear'),
+    ),
+    h(
+      'button',
+      { type: 'button', disabled: busy !== '', onClick: () => { void load(); }, style: { ...secondaryButtonStyle, opacity: busy !== '' ? 0.6 : 1 } },
+      t('accessEventsRefresh'),
+    ),
+  );
+
+  if (allowlistOff) {
+    return h(
+      'div',
+      { style: { marginBottom: 14 } },
+      h(
+        'div',
+        { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', lineHeight: '18px' } },
+        t('accessEventsOnlyAllowlist'),
+      ),
+    );
+  }
+
+  if (rows === null) {
+    return h('div', { style: { marginBottom: 14, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+      failure !== '' ? failure : t('loading'));
+  }
+
+  if (rows.length === 0) {
+    return h(
+      'div',
+      { 'data-feishu-access-events': 'empty', style: { marginBottom: 14 } },
+      head,
+      h(
+        'div',
+        { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', lineHeight: '18px' } },
+        failure !== '' ? failure : t('accessEventsEmpty'),
+      ),
+    );
+  }
+
+  return h(
+    'div',
+    { 'data-feishu-access-events': 'list', style: { marginBottom: 16 } },
+    head,
+    h(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+      ...rows.map((row) =>
+        h(
+          'div',
+          {
+            key: String(row.id),
+            'data-feishu-access-event': String(row.id),
+            style: {
+              border: '0.5px solid var(--dsw-alias-border-l2)',
+              borderRadius: 8,
+              padding: '10px 12px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              background: 'var(--dsw-alias-bg-l2, transparent)',
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
+            h(
+              'span',
+              { style: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-bg-l3, rgba(0,0,0,0.06))', color: 'var(--dsw-alias-label-secondary)' } },
+              row.chatType === 'group' ? t('accessEventGroup') : t('accessEventP2p'),
+            ),
+            // The name is what the admin recognises; the open_id is what the
+            // allowlist stores, so both are shown — the name first, at reading
+            // size, and the id beside it in the same monospace face as the chat.
+            h(
+              'span',
+              { style: { fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+              row.senderName !== '' ? row.senderName : row.senderOpenId,
+            ),
+            row.senderName !== ''
+              ? h(
+                  'span',
+                  { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', fontFamily: 'ui-monospace, monospace' } },
+                  row.senderOpenId,
+                )
+              : null,
+            row.count > 1
+              ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, t('accessEventCount').replace('{count}', String(row.count)))
+              : null,
+            h(
+              'span',
+              { style: { flex: 1, minWidth: 0, fontSize: 11, color: 'var(--dsw-alias-label-secondary)', textAlign: 'right' } },
+              formatTimestamp(row.lastAt),
+            ),
+          ),
+          row.chatType === 'group'
+            ? h(
+                'div',
+                { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', fontFamily: 'ui-monospace, monospace' } },
+                `${t('accessEventChat')} ${row.chatName !== '' ? `${row.chatName} ` : ''}${row.chatId}`,
+              )
+            : null,
+          h(
+            'div',
+            { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
+            h(
+              'span',
+              { style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary))' } },
+              row.reason === 'chat-not-allowlisted'
+                ? t('accessEventReasonChat')
+                : row.reason === 'sender-not-allowlisted'
+                  ? t('accessEventReasonSender')
+                  : t('accessEventReasonUser'),
+            ),
+            row.text !== ''
+              ? h('span', { style: { flex: 1, minWidth: 120, fontSize: 11, color: 'var(--dsw-alias-label-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `「${row.text}」`)
+              : h('span', { style: { flex: 1 } }),
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy !== '',
+                onClick: () => { void act(String(row.id), 'allow'); },
+                style: { ...permissionsPrimaryButtonStyle, height: 26, opacity: busy !== '' ? 0.6 : 1, cursor: busy !== '' ? 'not-allowed' : 'pointer' },
+              },
+              t('accessAllow'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy !== '',
+                onClick: () => { void act(String(row.id), 'dismiss'); },
+                style: { ...secondaryButtonStyle, height: 26, opacity: busy !== '' ? 0.6 : 1 },
+              },
+              t('accessDismiss'),
+            ),
+          ),
+        ),
+      ),
+    ),
+    flash !== ''
+      ? h('div', { role: 'status', style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, flash)
+      : null,
+    failure !== ''
+      ? h('div', { role: 'alert', style: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' } }, failure)
+      : null,
+  );
+}
+
 /**
  * The configuration body, shared by both entry points.
  *
@@ -1801,10 +2219,6 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
 
   const value = state.value ?? {};
   const writable = state.writable !== false;
-  // A secret field is reported by reference, never by value: keep a local
-  // override that only becomes a write when the user types something.
-  const secretStored = read(value, ['connection', 'appSecret'], '') !== '';
-  const secretInput = draft.secret ?? '';
 
   /**
    * Buffer one edit; the whole page submits together.
@@ -1946,7 +2360,7 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
     setFailed(false);
     setSaveError('');
     try {
-      const ops = buildSaveOps(draft, secretInput);
+      const ops = buildSaveOps(draft);
       if (ops.length === 0) {
         setSavedAt(Date.now());
         return;
@@ -2318,65 +2732,39 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
       h(
         Section,
         { title: t('connection') },
+        h(
+          'div',
+          {
+            'data-feishu-bot-switch': current(['connection', 'enabled'], true) === false ? 'off' : 'on',
+            style: { ...statusCardStyle, gap: 2, marginBottom: 12 },
+          },
+          h(Toggle, {
+            label: t('botEnabled'),
+            checked: current(['connection', 'enabled'], true) !== false,
+            disabled,
+            onChange: (next) => edit(['connection', 'enabled'], next),
+          }),
+          h(
+            'div',
+            { style: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' } },
+            t('botEnabledHint'),
+          ),
+        ),
         h(BridgeStatusCard, {
           t,
           refreshToken: statusRefreshToken,
-          formAppId: String(current(['connection', 'appId'], '') ?? ''),
-          formDomain: String(current(['connection', 'domain'], 'feishu') ?? 'feishu'),
         }),
-        textField(['connection', 'appId'], t('appId'), t('appIdHint')),
-        h(
-          Field,
-          { label: t('appSecret'), hint: t('appSecretHint') },
-          h('input', {
-            type: 'password',
-            value: secretInput,
-            disabled,
-            placeholder: secretStored ? '••••••••（' + t('appSecretStored') + '）' : '',
-            autoComplete: 'new-password',
-            onChange: (event) => {
-              setDraft((currentDraft) => ({ ...currentDraft, secret: event.target.value, clearSecret: false }));
-              setFailed(false);
-            },
-            style: inputStyle,
-          }),
-          secretStored
-            ? h(
-                'label',
-                { style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-                h('input', {
-                  type: 'checkbox',
-                  checked: draft.clearSecret === true,
-                  disabled,
-                  onChange: (event) => {
-                    setDraft((currentDraft) => ({ ...currentDraft, clearSecret: event.target.checked, secret: '' }));
-                    setFailed(false);
-                  },
-                }),
-                t('appSecretClear'),
-              )
-            : null,
-        ),
-        selectField(['connection', 'domain'], t('domain'), [
-          ['feishu', 'domainFeishu'],
-          ['lark', 'domainLark'],
-        ]),
-        h(
-          'div',
-          { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 } },
-          selectField(['connection', 'logLevel'], t('logLevel'), [
-            ['error', 'error'],
-            ['warn', 'warn'],
-            ['info', 'info'],
-            ['debug', 'debug'],
-          ]),
-          h(Toggle, {
-            label: t('debug'),
-            checked: current(['connection', 'debug'], false) === true,
-            disabled,
-            onChange: (next) => edit(['connection', 'debug'], next),
-          }),
-        ),
+        h(AccountSourceNote, { t }),
+        // The CLI location is the only connection setting this plugin owns. It
+        // is normally empty: the connector manages one installation, and pinning
+        // a directory is only for a deployment with several.
+        textField(['connection', 'binDir'], t('binDir'), t('binDirHint')),
+        h(Toggle, {
+          label: t('debug'),
+          checked: current(['connection', 'debug'], false) === true,
+          disabled,
+          onChange: (next) => edit(['connection', 'debug'], next),
+        }),
       ),
     ),
 
@@ -2401,6 +2789,27 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
           ['open', 'modeOpen'],
           ['allowlist', 'modeAllowlist'],
         ]),
+        // Recent refusals come first: in allowlist mode they are the actionable
+        // part of this section (who was turned away, and the button that fixes
+        // it), while the two textareas below stay the authoritative lists.
+        h(AccessEventsPanel, {
+          t,
+          mode: String(current(['access', 'mode'], 'open')),
+          // The button writes the real configuration underneath this form. Two
+          // things have to follow it: a buffered edit of either list is dropped
+          // (otherwise pressing Save later would write the pre-click values back
+          // over what the button just added), and the snapshot is refreshed so
+          // the textareas show the stored lists.
+          onAllowed: () => {
+            setDraft((currentDraft) => {
+              const next = { ...currentDraft };
+              delete next['access.allowUsers'];
+              delete next['access.allowChats'];
+              return next;
+            });
+            if (typeof onSaved === 'function') onSaved();
+          },
+        }),
         String(current(['access', 'mode'], 'open')) === 'allowlist'
           ? h(
               'div',
@@ -2452,7 +2861,20 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
       h(
         Section,
         { title: t('agentPromptSection') },
-        textAreaField(['session', 'prompt'], t('agentPrompt'), t('agentPromptHint'), 5),
+        h(Toggle, {
+          label: t('agentPromptOverride'),
+          checked: current(['session', 'promptOverride'], false) === true,
+          disabled,
+          onChange: (next) => edit(['session', 'promptOverride'], next),
+        }),
+        textAreaField(
+          ['session', 'prompt'],
+          current(['session', 'promptOverride'], false) === true ? t('agentPromptGlobal') : t('agentPrompt'),
+          current(['session', 'promptOverride'], false) === true
+            ? t('agentPromptOverrideHint')
+            : t('agentPromptHint'),
+          5,
+        ),
       ),
     ),
 
@@ -2777,6 +3199,9 @@ function SettingsSectionPage(props) {
 /** Prefix the Host half pins onto every Session it creates. */
 const TITLE_MARKER = '飞书';
 
+/** Fence languages the Host half accepts for the structured card conclusion. */
+const RESULT_FENCE_LANGUAGES = ['result', 'feishu-result'];
+
 /**
  * The Feishu mark shown in a Session row's leading cell.
  *
@@ -2819,11 +3244,25 @@ function SessionRowLeading(props) {
   return h(FeishuGlyph);
 }
 
+/**
+ * The structured conclusion fence is card metadata, not answer content.
+ *
+ * The Host half asks the agent to close a reply with a ```result block so the
+ * card can colour itself. Feishu strips it before rendering the card; the DSH
+ * Chat flow would otherwise show it as an ordinary code block, so a fence layer
+ * that renders nothing replaces the block in every conversation view.
+ *
+ * @returns {null} nothing is rendered.
+ */
+function HideResultFence() {
+  return null;
+}
+
 export default {
-  // `remote` and its two namespaces are separate Cordis services: the container
+  // `remote` and its namespaces are separate Cordis services: the container
   // alone cannot read a namespace, and a runtime ctx.inject never resolves one.
-  // Both namespaces ship with the web-app bundle, so they are static deps here.
-  inject: ['slots', 'configForms', 'locale', 'remote', 'remote.session', 'remote.agentPresets', 'remote.settings'],
+  // The namespaces ship with the web-app bundle, so they are static deps here.
+  inject: ['slots', 'configForms', 'locale', 'remote', 'remote.models', 'remote.agentPresets', 'remote.settings'],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'feishu-agent: settings dictionaries');
 
@@ -2845,10 +3284,10 @@ export default {
 
     const form = ctx.configForms.get(ENTRY_ID);
     // `remote` is only the container: each generated namespace is its own
-    // Cordis service, so both are declared in this plugin's static `inject`
+    // Cordis service, so they are declared in this plugin's static `inject`
     // (the same way the shipped model selector does) and read here.
     const catalog = createCatalog({
-      models: ctx.remote.session,
+      models: ctx.remote.models,
       presets: ctx.remote.agentPresets,
     });
     pluginSources.form = form;
@@ -2896,6 +3335,27 @@ export default {
       'feishu-agent: session row leading mark',
     );
 
+    // Card metadata must not leak into the conversation. The Chat flow renders
+    // every fenced block that has a language through this slot, and a layer
+    // that returns no children replaces the block; registering an empty layer
+    // for the result languages therefore hides the block from every DSH view
+    // (past turns included) while the Host half still parses the raw text.
+    for (const key of RESULT_FENCE_LANGUAGES) {
+      ctx.effect(
+        () =>
+          ctx.slots.inject('conversation.chat.markdown.fence', () =>
+            ctx.slots.register(
+              {
+                name: 'conversation.chat.markdown.fence',
+                key,
+                id: `feishu-agent/result-fence/${key}`,
+              },
+              HideResultFence,
+            ),
+          ),
+        `feishu-agent: hide ${key} fence`,
+      );
+    }
 
     // A first-class Settings section, so the configuration is reachable from the
     // settings navigation instead of only from the plugin's own row.

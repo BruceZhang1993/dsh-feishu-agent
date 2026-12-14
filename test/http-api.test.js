@@ -10,6 +10,10 @@ const ROUTES = [
   { path: '/permissions/check', method: 'POST', key: 'check', value: { complete: true, missingRequired: [] } },
   { path: '/permissions/apply', method: 'POST', key: 'apply', value: { applied: true, code: 'applied' } },
   { path: '/reconnect', method: 'POST', key: 'reconnect', value: { accepted: true, status: { phase: 'connecting' } } },
+  { path: '/access/events', method: 'GET', key: 'accessEvents', value: { mode: 'allowlist', events: [] } },
+  { path: '/access/allow', method: 'POST', key: 'allowAccessEvent', value: { allowed: {}, events: [] } },
+  { path: '/access/dismiss', method: 'POST', key: 'dismissAccessEvent', value: { events: [] } },
+  { path: '/access/clear', method: 'POST', key: 'clearAccessEvents', value: { events: [] } },
 ];
 
 /**
@@ -28,6 +32,10 @@ function makeDependencies(overrides = {}) {
     check: record('check', ROUTES[1].value),
     apply: record('apply', ROUTES[2].value),
     reconnect: record('reconnect', ROUTES[3].value),
+    accessEvents: record('accessEvents', ROUTES[4].value),
+    allowAccessEvent: record('allowAccessEvent', ROUTES[5].value),
+    dismissAccessEvent: record('dismissAccessEvent', ROUTES[6].value),
+    clearAccessEvents: record('clearAccessEvents', ROUTES[7].value),
     ...overrides,
   };
   return { dependencies, calls };
@@ -149,6 +157,37 @@ test('query strings and trailing slashes do not change the route', async () => {
       assert.equal(body.ok, true);
     }
   });
+});
+
+test('each operation receives the request query as one plain object', async () => {
+  const seen = [];
+  const { dependencies } = makeDependencies({
+    allowAccessEvent: async (query) => {
+      seen.push(query);
+      return { allowed: {}, events: [] };
+    },
+  });
+  await withServer(createApiHandler(dependencies), async (base) => {
+    const { response, body } = await requestJson(base, `${API_PREFIX}/access/allow?id=evt-1&id=evt-2`, { method: 'POST' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.value, { allowed: {}, events: [] });
+  });
+  // The first value of a repeated key wins; a route takes scalars only.
+  assert.deepEqual(seen, [{ id: 'evt-1' }]);
+});
+
+test('a route that gets no query receives an empty object', async () => {
+  let seen = null;
+  const { dependencies } = makeDependencies({
+    status: async (query) => {
+      seen = query;
+      return { phase: 'connected' };
+    },
+  });
+  await withServer(createApiHandler(dependencies), async (base) => {
+    await requestJson(base, `${API_PREFIX}/status`);
+  });
+  assert.deepEqual(seen, {});
 });
 
 test('a prefix route that forwards the stripped path still routes', async () => {

@@ -6,8 +6,11 @@ import { ApprovalBridge } from '../lib/approval/bridge.js';
 /** Minimal event bus standing in for a Cordis context. */
 function fakeCtx() {
   const listeners = new Map();
+  const registrations = [];
   return {
-    on(name, handler) {
+    registrations,
+    on(name, handler, options) {
+      registrations.push({ name, options });
       if (!listeners.has(name)) listeners.set(name, new Set());
       listeners.get(name).add(handler);
       return () => listeners.get(name)?.delete(handler);
@@ -37,15 +40,16 @@ function makeBridge({ interaction = {}, send } = {}) {
     list: () => [{ key: 'p2p:ou_a', sessionId: 'session-1', chatId: 'oc_1' }],
   };
   const warnings = [];
+  const ctx = fakeCtx();
   const bridge = new ApprovalBridge({
-    ctx: fakeCtx(),
+    ctx,
     config,
     registry,
     send: send ?? (async () => {}),
     log: () => {},
     warn: (message) => warnings.push(message),
   });
-  return { bridge, warnings };
+  return { bridge, ctx, warnings };
 }
 
 test('an approval for a session this plugin does not own is delegated, never claimed', async () => {
@@ -142,6 +146,76 @@ test('a question posts options and answers with the chosen label', async () => {
   await bridge.handleCallback({ action: 'option', id: key, answer: '生产', chatId: 'oc_1' });
   const answer = await pending;
   assert.deepEqual(answer.answers, [{ id: 'q1', selected: ['生产'] }]);
+});
+
+test('both waterfalls are prepended so a request reaches this plugin before the Web bridge', () => {
+  const { bridge, ctx } = makeBridge();
+  bridge.mount();
+  for (const name of ['approval/request', 'user-questions/request']) {
+    const registration = ctx.registrations.find((entry) => entry.name === name);
+    assert.equal(registration?.options?.prepend, true, `${name} must be prepended`);
+  }
+});
+
+test('a batch registers every question before waiting, and answers may arrive out of order', async () => {
+  const sent = [];
+  const { bridge } = makeBridge({ send: async (chatId, card) => sent.push({ chatId, card }) });
+  const pending = bridge.onQuestion(
+    {
+      agent: { id: 'session-1' },
+      questions: [
+        { id: 'q1', question: 'A?', options: [{ label: 'A1' }] },
+        { id: 'q2', question: 'B?', options: [{ label: 'B1' }] },
+      ],
+    },
+    async () => {
+      throw new Error('should not delegate');
+    },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const keys = [...bridge.pending.keys()];
+  assert.equal(keys.length, 2, 'both slots exist before the first answer');
+  await bridge.handleCallback({ action: 'option', id: keys[1], answer: 'B1', chatId: 'oc_1' });
+  await bridge.handleCallback({ action: 'option', id: keys[0], answer: 'A1', chatId: 'oc_1' });
+  assert.deepEqual((await pending).answers, [
+    { id: 'q1', selected: ['A1'] },
+    { id: 'q2', selected: ['B1'] },
+  ]);
+});
+
+test('a typed reply answers the oldest waiting question as free text', async () => {
+  const { bridge } = makeBridge();
+  const pending = bridge.onQuestion(
+    { agent: { id: 'session-1' }, questions: [{ id: 'q1', question: '工单号？' }] },
+    async () => {
+      throw new Error('should not delegate');
+    },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(
+    bridge.answerWithText({ chatId: 'oc_evil', sessionId: 'session-1', text: '225470' }),
+    false,
+    'another chat cannot answer this question',
+  );
+  assert.equal(
+    bridge.answerWithText({ chatId: 'oc_1', sessionId: 'session-other', text: '225470' }),
+    false,
+    'another session in the same chat cannot answer it',
+  );
+  assert.equal(bridge.answerWithText({ chatId: 'oc_1', sessionId: 'session-1', text: '  225470  ' }), true);
+  assert.deepEqual((await pending).answers, [{ id: 'q1', selected: [], custom: '225470' }]);
+});
+
+test('disposal leaves questions unanswered instead of inventing an option label', async () => {
+  const { bridge } = makeBridge({ interaction: { answerTimeoutSec: 30 } });
+  bridge.mount();
+  const pending = bridge.onQuestion(
+    { agent: { id: 'session-1' }, questions: [{ id: 'q1', question: 'x' }] },
+    async () => ({ answers: [] }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  bridge.dispose();
+  assert.deepEqual((await pending).answers, [{ id: 'q1', selected: [] }]);
 });
 
 test('turning forwarding off delegates both waterfalls', async () => {

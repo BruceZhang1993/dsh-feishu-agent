@@ -45,8 +45,7 @@ var FEISHU_LOGO_DATA_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAA
 
 // client/save-ops.js
 var UI_ONLY_KEYS = /* @__PURE__ */ new Set(["secret", "clearSecret"]);
-var SECRET_PATH = ["connection", "appSecret"];
-function buildSaveOps(draft, secretInput = "") {
+function buildSaveOps(draft) {
   const ops = [];
   for (const [key, value] of Object.entries(draft ?? {})) {
     if (UI_ONLY_KEYS.has(key)) continue;
@@ -54,12 +53,6 @@ function buildSaveOps(draft, secretInput = "") {
     if (path.length === 0) continue;
     if (value === void 0) continue;
     ops.push({ op: "set", path, value });
-  }
-  if (typeof secretInput === "string" && secretInput.length > 0) {
-    ops.push({ op: "set", path: [...SECRET_PATH], value: secretInput });
-  }
-  if (draft?.clearSecret === true) {
-    ops.push({ op: "set", path: [...SECRET_PATH], value: "" });
   }
   return ops;
 }
@@ -180,6 +173,20 @@ function applyPermissions(options = {}) {
 function reconnectBridge(options = {}) {
   return requestApi("/reconnect", { timeoutMs: 3e4, ...options, method: "POST" });
 }
+function fetchAccessEvents(options = {}) {
+  return requestApi("/access/events", { ...options, method: "GET" });
+}
+function allowAccessEvent(id, options = {}) {
+  const query = new URLSearchParams({ id: String(id ?? "") });
+  return requestApi(`/access/allow?${query.toString()}`, { timeoutMs: 2e4, ...options, method: "POST" });
+}
+function dismissAccessEvent(id, options = {}) {
+  const query = new URLSearchParams({ id: String(id ?? "") });
+  return requestApi(`/access/dismiss?${query.toString()}`, { ...options, method: "POST" });
+}
+function clearAccessEvents(options = {}) {
+  return requestApi("/access/clear", { ...options, method: "POST" });
+}
 
 // lib/card/template.js
 var SECTIONS = ["activity", "ticket", "progress", "thinking", "tools", "result", "footer"];
@@ -285,12 +292,12 @@ var PLACEHOLDER_DOCS = [
   },
   {
     name: "result",
-    summary: "\u7ED3\u8BBA\u533A markdown\uFF1A\u8FD0\u884C\u4E2D\u662F\u6D41\u5F0F\u6B63\u6587\uFF0C\u7ED3\u675F\u540E\u662F\u7ED3\u8BBA\u4E0E\u5904\u7406\u5EFA\u8BAE\uFF1B\u5360\u4F4D\u7B26\u5F62\u5F0F\u4E0D\u62C6\u5206\u4EE3\u7801\u5757",
-    example: "**\u7ED3\u8BBA**\n\u5DF2\u5B9A\u4F4D\u5230\u56DE\u8C03\u8D85\u65F6\u539F\u56E0\u2026"
+    summary: "\u7ED3\u8BBA\u533A markdown\uFF1A\u8FD0\u884C\u4E2D\u662F\u6D41\u5F0F\u6B63\u6587\uFF0C\u7ED3\u675F\u540E\u662F\u6A21\u578B\u7684\u539F\u59CB\u56DE\u7B54\uFF08\u6B63\u6587\u6CA1\u5199\u5904\u7406\u5EFA\u8BAE\u65F6\u8865 advice\uFF09\uFF1B\u5360\u4F4D\u7B26\u5F62\u5F0F\u6C38\u8FDC\u662F\u5355\u4E2A markdown \u5143\u7D20",
+    example: "\u5DF2\u5B9A\u4F4D\u5230\u56DE\u8C03\u8D85\u65F6\u539F\u56E0\u2026"
   },
   {
     name: "progress",
-    summary: "\u6B65\u9AA4\u5217\u8868 markdown\uFF0C\u6BCF\u884C\u4E00\u4E2A\u6B65\u9AA4",
+    summary: "\u6B65\u9AA4\u5217\u8868 markdown\uFF0C\u6BCF\u884C\u4E00\u4E2A\u6B65\u9AA4\u3002\u884C\u5C3E\u662F\u8FD9\u4E00\u6B65\u7684\u8C03\u7528\u63CF\u8FF0\uFF08Agent \u7ED9\u7684 description\uFF0C\u6CA1\u6709\u5C31\u7ED9\u6700\u80FD\u8BF4\u660E\u610F\u56FE\u7684\u53C2\u6570\uFF09\uFF0C\u4E0D\u662F\u5DE5\u5177\u8F93\u51FA",
     example: "\u{1F4E8} \u6536\u5230\u8BF7\u6C42\n\u2705 \u8C03\u7528 bash \xB7 \u67E5\u770B\u65E5\u5FD7"
   },
   {
@@ -313,7 +320,7 @@ var SECTION_DOCS = [
   {
     name: "progress",
     tag: "markdown",
-    summary: "\u6B65\u9AA4\u6D41\uFF1B\u6CA1\u6709\u6B65\u9AA4\u65F6\u79FB\u9664\u3002\u9ED8\u8BA4\u6A21\u677F\u4E0D\u542B\u8FD9\u4E00\u5757\uFF0C\u9700\u8981\u65F6\u81EA\u5DF1\u52A0"
+    summary: "\u6B65\u9AA4\u6D41\uFF08\u8C03\u7528\u63CF\u8FF0\uFF0C\u4E0D\u542B\u5DE5\u5177\u8F93\u51FA\uFF09\uFF1B\u6CA1\u6709\u6B65\u9AA4\u65F6\u79FB\u9664\u3002\u9ED8\u8BA4\u6A21\u677F\u4E0D\u542B\u8FD9\u4E00\u5757\uFF0C\u9700\u8981\u65F6\u81EA\u5DF1\u52A0"
   },
   {
     name: "thinking",
@@ -328,7 +335,7 @@ var SECTION_DOCS = [
   {
     name: "result",
     tag: "markdown",
-    summary: "\u7ED3\u8BBA\u533A\uFF1A\u8FD0\u884C\u4E2D\u662F\u6D41\u5F0F\u6B63\u6587\uFF0C\u7ED3\u675F\u540E\u662F\u7ED3\u8BBA + \u5904\u7406\u5EFA\u8BAE\uFF0C\u7A7A\u65F6\u79FB\u9664\uFF1B\u56F4\u680F\u4EE3\u7801\u5757\u4F1A\u62C6\u6210\u9ED8\u8BA4\u6298\u53E0\u7684\u300C\u{1F4BB} \u8BED\u8A00 \xB7 N \u884C\u300D\u4EE3\u7801\u9762\u677F\uFF08\u8BBE\u7F6E\u91CC\u53EF\u5173\u6389\uFF09"
+    summary: "\u7ED3\u8BBA\u533A\uFF1A\u8FD0\u884C\u4E2D\u662F\u6D41\u5F0F\u6B63\u6587\uFF0C\u7ED3\u675F\u540E\u662F\u6A21\u578B\u7684\u539F\u59CB\u56DE\u7B54\uFF08\u4E0E DSH \u4F1A\u8BDD\u4E00\u81F4\uFF0C\u4EE3\u7801\u5757\u539F\u6837\u5185\u8054\uFF09\uFF0C\u6B63\u6587\u6CA1\u5199\u5904\u7406\u5EFA\u8BAE\u65F6\u8865\u4E0A advice\uFF0C\u7A7A\u65F6\u79FB\u9664\uFF1B\u53EA\u6709\u6CA1\u6709\u56DE\u7B54\u6587\u672C\u652F\u6491\u7684\u5361\u7247\u72EC\u5360\u7ED3\u8BBA\u624D\u4F1A\u628A\u56F4\u680F\u4EE3\u7801\u5757\u62C6\u6210\u9ED8\u8BA4\u6298\u53E0\u7684\u300C\u{1F4BB} \u8BED\u8A00 \xB7 N \u884C\u300D\u4EE3\u7801\u9762\u677F"
   },
   {
     name: "footer",
@@ -781,25 +788,41 @@ var EN = {
   title: "Feishu agent",
   description: "Connect Feishu over the long connection. Private chats and group @-mentions start sessions; every request gets a live progress card. Check the connection and Feishu permissions right here.",
   connection: "Connection",
-  appId: "App ID",
-  appIdHint: "From Feishu Open Platform \u2192 Credentials. `env:FEISHU_APP_ID` reads the environment.",
-  appSecret: "App secret",
-  appSecretHint: "Leave blank to keep the stored secret. Set it to replace, or clear it explicitly.",
-  appSecretStored: "A secret is stored.",
-  appSecretClear: "Clear stored secret",
-  domain: "Domain",
+  botEnabled: "Feishu bot",
+  botEnabledHint: "Global switch. Turned off, the bridge closes its long connection and stops receiving or answering Feishu messages; this page and the stored credentials keep working. Saving applies it immediately.",
+  binDir: "lark-cli directory",
+  binDirHint: "Absolute directory holding lark-cli. Leave empty to use the installation the Feishu connector manages; set it only when this Host has several and the bridge must use a specific one.",
+  accountSourceTitle: "Where the account comes from",
+  accountSourceBody: "The Feishu connection belongs to the official @deepseek-ai/dsh-feishu connector: it owns lark-cli, the app the account is linked to, and the single event bus Feishu allows per app. This plugin only decides whether to attach to that bus, so there are no App ID or secret fields here. Install the connector and connect the account on its plugin page; this page then shows the live state.",
+  accountSourceOpen: "Open the Feishu connector",
   domainFeishu: "Feishu (China)",
   domainLark: "Lark (international)",
-  logLevel: "SDK log level",
   debug: "Log every event",
   access: "Access",
   mode: "Who may trigger",
+  accessEventsHint: "Messages refused by the allowlist are listed here for a while: one click adds the sender (and, for a group, the chat) to the lists below and saves them. Nobody in the group sees anything.",
+  accessEventsEmpty: "No refused messages yet. They appear here as soon as someone the allowlist blocks tries to reach the bot.",
+  accessEventsRefresh: "Refresh",
+  accessEventsClear: "Clear all",
+  accessEventsUnavailable: "This Host does not serve the Settings web API, so refusals cannot be listed here.",
+  accessEventsOnlyAllowlist: 'Records appear here while "who may trigger" is set to the allowlist. With open access nobody is refused.',
+  accessEventGroup: "Group",
+  accessEventP2p: "Direct",
+  accessEventCount: "{count} times",
+  accessEventChat: "Chat",
+  accessEventReasonChat: "the chat is not in the allowed group chats",
+  accessEventReasonSender: "the sender is not in the allowed users",
+  accessEventReasonUser: "the sender is not in the allowed users",
+  accessAllow: "Allow",
+  accessDismiss: "Dismiss",
+  accessAllowed: "Added to the allowlist and saved. The next message from them goes through.",
+  accessAllowAlready: "Already allowed; the record was simply removed.",
   modeOpen: "Anyone who can reach the bot",
   modeAllowlist: "Only the listed users and chats",
   allowUsers: "Allowed users",
-  allowUsersHint: "One open_id per line (ou_\u2026). `feishu:` prefix is accepted.",
+  allowUsersHint: "One open_id per line (ou_\u2026). `feishu:` prefix is accepted. Everyone who talks to the bot must be here, including senders in a listed group.",
   allowChats: "Allowed group chats",
-  allowChatsHint: "One chat id per line (oc_\u2026). A listed chat admits every member.",
+  allowChatsHint: "One chat id per line (oc_\u2026). A listed group only works for users who are also in the allowed-users list.",
   requireMention: "Only react to group @-mentions",
   session: "New session defaults",
   workspace: "Workspace",
@@ -826,11 +849,14 @@ var EN = {
   busyReject: "Reject and tell the user",
   agentPromptSection: "Feishu-only prompt",
   agentPrompt: "Extra instructions",
+  agentPromptGlobal: "Global prompt",
   agentPromptHint: "Appended only to Agents this plugin creates, never to other DSH sessions. Edits apply to the next turn. Use it for calling conventions.",
+  agentPromptOverride: "Replace the built-in DSH system prompt",
+  agentPromptOverrideHint: "On, the text above replaces the DSH persona and base instructions for Agents this plugin creates. Tool usage instructions are always kept \u2014 including the PTC run_code SDK and MCP instructions \u2014 along with file-reference guidance, the Feishu conversation context and the card reply convention. Off, it is appended as before. Empty text always falls back to appending.",
   card: "Card",
   showTools: "Show the tool-call panel",
   showThinking: "Show the thinking panel",
-  foldCodeBlocks: "Fold code blocks in the conclusion",
+  foldCodeBlocks: "Fold code blocks in a card-only conclusion",
   toolsExpanded: "Open the tool panel expanded",
   thinkingExpanded: "Open the thinking panel expanded",
   thinkingMaxChars: "Thinking characters kept",
@@ -917,11 +943,16 @@ var EN = {
   statusReconnecting: "Reconnecting",
   statusDisconnected: "Disconnected",
   statusError: "Error",
-  statusUnconfigured: "Not configured",
+  statusNoCli: "lark-cli not found",
+  statusSignedOut: "Account not connected",
+  statusBusTaken: "Event bus taken by another process",
+  statusDisabled: "Switched off",
+  statusDisabledHint: "The global switch is off. Turn it on above and save to resume receiving Feishu messages.",
   statusDetail: "Detail",
   statusAppId: "App",
   statusDomain: "Domain",
   statusBot: "Bot",
+  statusCli: "CLI",
   statusLastEvent: "Last event",
   statusConversations: "Conversations",
   statusVersion: "Version",
@@ -955,7 +986,7 @@ var EN = {
   permissionsApplyOverLimit: "The per-version approval quota is exhausted; enable the scope in the developer console.",
   permissionsApplySuperScope: "This is a high-sensitivity scope; enable it in the developer console.",
   permissionsFailed: "The permission operation failed.",
-  permissionsNotConfigured: "Fill in the credentials and save them before checking permissions.",
+  permissionsNotConfigured: "The Feishu connector has no connected account yet. Connect one on its plugin page, then check again.",
   permissionsUnavailable: "Cannot check permissions: this Host does not serve the Settings page web API.",
   permissionsCheckedAt: "Checked at",
   permissionsPendingScopes: "Waiting for approval",
@@ -976,25 +1007,41 @@ var ZH = {
   title: "\u98DE\u4E66 Agent",
   description: "\u901A\u8FC7\u957F\u8FDE\u63A5\u63A5\u5165\u98DE\u4E66\u3002\u79C1\u804A\u4E0E\u7FA4\u804A @ \u90FD\u4F1A\u5F00\u542F\u4F1A\u8BDD\uFF0C\u6BCF\u6761\u8BF7\u6C42\u5F97\u5230\u4E00\u5F20\u5B9E\u65F6\u66F4\u65B0\u7684\u8FDB\u5EA6\u5361\u7247\uFF1B\u8FD9\u91CC\u53EF\u4EE5\u67E5\u770B\u8FDE\u63A5\u72B6\u6001\u5E76\u6821\u9A8C\u98DE\u4E66\u6743\u9650\u3002",
   connection: "\u8FDE\u63A5",
-  appId: "App ID",
-  appIdHint: "\u5728\u98DE\u4E66\u5F00\u653E\u5E73\u53F0 \u2192 \u51ED\u8BC1\u4E0E\u57FA\u7840\u4FE1\u606F \u67E5\u770B\u3002\u586B `env:FEISHU_APP_ID` \u8868\u793A\u8BFB\u73AF\u5883\u53D8\u91CF\u3002",
-  appSecret: "App Secret",
-  appSecretHint: "\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5DF2\u4FDD\u5B58\u7684\u5BC6\u94A5\uFF1B\u586B\u5199\u5219\u66FF\u6362\uFF0C\u6E05\u7A7A\u9700\u663E\u5F0F\u64CD\u4F5C\u3002",
-  appSecretStored: "\u5DF2\u4FDD\u5B58\u5BC6\u94A5\u3002",
-  appSecretClear: "\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684\u5BC6\u94A5",
-  domain: "\u57DF\u540D",
+  botEnabled: "\u542F\u7528\u98DE\u4E66\u673A\u5668\u4EBA",
+  botEnabledHint: "\u5168\u5C40\u5F00\u5173\u3002\u5173\u95ED\u540E\u63D2\u4EF6\u4F1A\u65AD\u5F00\u98DE\u4E66\u957F\u8FDE\u63A5\uFF0C\u4E0D\u518D\u63A5\u6536\u6216\u56DE\u590D\u4EFB\u4F55\u6D88\u606F\uFF1B\u8BBE\u7F6E\u9875\u4E0E\u5DF2\u4FDD\u5B58\u7684\u51ED\u636E\u4ECD\u7136\u53EF\u7528\u3002\u4FDD\u5B58\u540E\u7ACB\u5373\u751F\u6548\u3002",
+  binDir: "lark-cli \u76EE\u5F55",
+  binDirHint: "\u5B58\u653E lark-cli \u53EF\u6267\u884C\u6587\u4EF6\u7684\u7EDD\u5BF9\u76EE\u5F55\u3002\u7559\u7A7A\u8868\u793A\u4F7F\u7528\u98DE\u4E66\u8FDE\u63A5\u5668\u7BA1\u7406\u7684\u90A3\u4E00\u4EFD\uFF1B\u53EA\u6709\u672C\u673A\u5B58\u5728\u591A\u4E2A\u5B89\u88C5\u3001\u5FC5\u987B\u6307\u5B9A\u67D0\u4E00\u4E2A\u65F6\u624D\u9700\u8981\u586B\u3002",
+  accountSourceTitle: "\u8D26\u53F7\u6765\u81EA\u54EA\u91CC",
+  accountSourceBody: "\u98DE\u4E66\u8FDE\u63A5\u7531\u5B98\u65B9 @deepseek-ai/dsh-feishu \u8FDE\u63A5\u5668\u8D1F\u8D23\uFF1A\u5B83\u7BA1\u7406 lark-cli\u3001\u8D26\u53F7\u7ED1\u5B9A\u7684\u5E94\u7528\uFF0C\u4EE5\u53CA\u98DE\u4E66\u5141\u8BB8\u7684\u6BCF\u4E2A\u5E94\u7528\u552F\u4E00\u7684\u90A3\u4E2A\u4E8B\u4EF6\u603B\u7EBF\u3002\u672C\u63D2\u4EF6\u53EA\u51B3\u5B9A\u8981\u4E0D\u8981\u63A5\u4E0A\u90A3\u6761\u603B\u7EBF\uFF0C\u6240\u4EE5\u8FD9\u91CC\u6CA1\u6709 App ID / Secret \u8F93\u5165\u6846\u3002\u5728\u8FDE\u63A5\u5668\u7684\u63D2\u4EF6\u9875\u5B89\u88C5\u5E76\u8FDE\u63A5\u8D26\u53F7\u540E\uFF0C\u672C\u9875\u4F1A\u663E\u793A\u5B9E\u65F6\u72B6\u6001\u3002",
+  accountSourceOpen: "\u6253\u5F00\u98DE\u4E66\u8FDE\u63A5\u5668",
   domainFeishu: "\u98DE\u4E66\uFF08\u4E2D\u56FD\uFF09",
   domainLark: "Lark\uFF08\u56FD\u9645\uFF09",
-  logLevel: "SDK \u65E5\u5FD7\u7EA7\u522B",
   debug: "\u8BB0\u5F55\u6BCF\u4E2A\u4E8B\u4EF6",
   access: "\u8BBF\u95EE\u63A7\u5236",
   mode: "\u8C01\u53EF\u4EE5\u89E6\u53D1",
+  accessEventsHint: "\u767D\u540D\u5355\u6321\u56DE\u7684\u6D88\u606F\u4F1A\u4E34\u65F6\u8BB0\u5728\u8FD9\u91CC\uFF1A\u70B9\u4E00\u4E0B\u5C31\u628A\u8FD9\u4E2A\u4EBA\uFF08\u7FA4\u804A\u8FD8\u4F1A\u628A\u7FA4\uFF09\u52A0\u8FDB\u4E0B\u9762\u7684\u540D\u5355\u5E76\u4FDD\u5B58\uFF0C\u7FA4\u91CC\u7684\u4EBA\u770B\u4E0D\u5230\u4EFB\u4F55\u63D0\u793A\u3002",
+  accessEventsEmpty: "\u8FD8\u6CA1\u6709\u88AB\u6321\u56DE\u7684\u8BB0\u5F55\u3002\u6709\u4EBA\u88AB\u767D\u540D\u5355\u62E6\u4F4F\u65F6\uFF0C\u8FD9\u91CC\u4F1A\u7ACB\u523B\u51FA\u73B0\u4E00\u6761\u3002",
+  accessEventsRefresh: "\u5237\u65B0",
+  accessEventsClear: "\u5168\u90E8\u6E05\u7A7A",
+  accessEventsUnavailable: "\u5F53\u524D Host \u6CA1\u6709\u63D0\u4F9B\u8BBE\u7F6E\u7F51\u9875\u63A5\u53E3\uFF0C\u8FD9\u91CC\u8BFB\u4E0D\u5230\u88AB\u6321\u56DE\u7684\u8BB0\u5F55\u3002",
+  accessEventsOnlyAllowlist: "\u53EA\u6709\u300C\u4EC5\u767D\u540D\u5355\u300D\u6A21\u5F0F\u624D\u4F1A\u8BB0\u5F55\u88AB\u6321\u56DE\u7684\u6D88\u606F\uFF1B\u5F00\u653E\u6A21\u5F0F\u4E0B\u6CA1\u4EBA\u4F1A\u88AB\u62D2\u7EDD\u3002",
+  accessEventGroup: "\u7FA4\u804A",
+  accessEventP2p: "\u79C1\u804A",
+  accessEventCount: "\u7B2C {count} \u6B21",
+  accessEventChat: "\u7FA4",
+  accessEventReasonChat: "\u7FA4\u4E0D\u5728\u5141\u8BB8\u7684\u7FA4\u91CC",
+  accessEventReasonSender: "\u53D1\u6D88\u606F\u7684\u4EBA\u4E0D\u5728\u5141\u8BB8\u7684\u7528\u6237\u91CC",
+  accessEventReasonUser: "\u53D1\u6D88\u606F\u7684\u4EBA\u4E0D\u5728\u5141\u8BB8\u7684\u7528\u6237\u91CC",
+  accessAllow: "\u52A0\u5165\u767D\u540D\u5355",
+  accessDismiss: "\u5FFD\u7565",
+  accessAllowed: "\u5DF2\u52A0\u5165\u767D\u540D\u5355\u5E76\u4FDD\u5B58\uFF0C\u4ED6\u4E0B\u4E00\u6761\u6D88\u606F\u5C31\u80FD\u6B63\u5E38\u89E6\u53D1\u3002",
+  accessAllowAlready: "\u672C\u6765\u5C31\u5728\u767D\u540D\u5355\u91CC\uFF0C\u5DF2\u628A\u8FD9\u6761\u8BB0\u5F55\u6E05\u6389\u3002",
   modeOpen: "\u4EFB\u4F55\u80FD\u7528\u673A\u5668\u4EBA\u7684\u4EBA",
   modeAllowlist: "\u4EC5\u767D\u540D\u5355\u4E2D\u7684\u7528\u6237\u4E0E\u7FA4",
   allowUsers: "\u5141\u8BB8\u7684\u7528\u6237",
-  allowUsersHint: "\u6BCF\u884C\u4E00\u4E2A open_id\uFF08ou_\u2026\uFF09\uFF0C\u4E5F\u63A5\u53D7 `feishu:` \u524D\u7F00\u3002",
+  allowUsersHint: "\u6BCF\u884C\u4E00\u4E2A open_id\uFF08ou_\u2026\uFF09\uFF0C\u4E5F\u63A5\u53D7 `feishu:` \u524D\u7F00\u3002\u6240\u6709\u548C\u673A\u5668\u4EBA\u5BF9\u8BDD\u7684\u4EBA\u90FD\u8981\u5217\u5728\u8FD9\u91CC\uFF0C\u5305\u62EC\u767D\u540D\u5355\u7FA4\u91CC @ \u673A\u5668\u4EBA\u7684\u6210\u5458\u3002",
   allowChats: "\u5141\u8BB8\u7684\u7FA4",
-  allowChatsHint: "\u6BCF\u884C\u4E00\u4E2A chat_id\uFF08oc_\u2026\uFF09\u3002\u5217\u5165\u7684\u7FA4\u5BF9\u6240\u6709\u6210\u5458\u5F00\u653E\u3002",
+  allowChatsHint: "\u6BCF\u884C\u4E00\u4E2A chat_id\uFF08oc_\u2026\uFF09\u3002\u5217\u5165\u7684\u7FA4\u53EA\u5BF9\u540C\u65F6\u5728\u300C\u5141\u8BB8\u7684\u7528\u6237\u300D\u91CC\u7684\u6210\u5458\u751F\u6548\u3002",
   requireMention: "\u7FA4\u91CC\u53EA\u54CD\u5E94 @ \u673A\u5668\u4EBA",
   session: "\u65B0\u4F1A\u8BDD\u9ED8\u8BA4\u503C",
   workspace: "\u5DE5\u4F5C\u533A",
@@ -1021,11 +1068,14 @@ var ZH = {
   busyReject: "\u62D2\u6536\u5E76\u63D0\u793A",
   agentPromptSection: "\u4EC5\u98DE\u4E66 Agent \u542F\u7528",
   agentPrompt: "\u9644\u52A0\u63D0\u793A\u8BCD",
+  agentPromptGlobal: "\u5168\u5C40\u63D0\u793A\u8BCD",
   agentPromptHint: "\u53EA\u6CE8\u5165\u5230\u672C\u63D2\u4EF6\u521B\u5EFA\u7684 Agent\uFF0C\u4E0D\u4F1A\u5F71\u54CD DSH \u5176\u4ED6\u4F1A\u8BDD\uFF1B\u4FEE\u6539\u540E\u4E0B\u4E00\u8F6E\u751F\u6548\u3002\u9002\u5408\u5199\u8C03\u7528\u7EA6\u5B9A\u3002",
+  agentPromptOverride: "\u66FF\u6362 DSH \u5185\u7F6E\u7CFB\u7EDF\u63D0\u793A\u8BCD",
+  agentPromptOverrideHint: "\u52FE\u9009\u540E\uFF0C\u4E0A\u9762\u7684\u6587\u672C\u4F1A\u66FF\u6362\u672C\u63D2\u4EF6\u521B\u5EFA\u7684 Agent \u7684 DSH \u4EBA\u683C\u4E0E\u57FA\u7840\u6307\u4EE4\u3002\u5DE5\u5177\u4F7F\u7528\u8BF4\u660E\u59CB\u7EC8\u4FDD\u7559\u2014\u2014\u5305\u62EC PTC \u7684 run_code SDK \u548C MCP \u670D\u52A1\u5668\u8BF4\u660E\u2014\u2014\u6587\u4EF6\u5F15\u7528\u89C4\u8303\u3001\u98DE\u4E66\u4F1A\u8BDD\u4E0A\u4E0B\u6587\u548C\u5361\u7247\u56DE\u590D\u7EA6\u5B9A\u4E5F\u4F1A\u9644\u52A0\u3002\u4E0D\u52FE\u9009\u5219\u4E0E\u539F\u6765\u4E00\u6837\u8FFD\u52A0\uFF1B\u7559\u7A7A\u65F6\u81EA\u52A8\u56DE\u5230\u9644\u52A0\u6A21\u5F0F\u3002",
   card: "\u5361\u7247",
   showTools: "\u663E\u793A\u5DE5\u5177\u8C03\u7528\u9762\u677F",
   showThinking: "\u663E\u793A\u601D\u8003\u6458\u8981\u9762\u677F",
-  foldCodeBlocks: "\u4EE3\u7801\u5757\u6298\u53E0\u663E\u793A",
+  foldCodeBlocks: "\u4EE3\u7801\u5757\u6298\u53E0\uFF08\u4EC5\u5361\u7247\u72EC\u5360\u7ED3\u8BBA\uFF09",
   toolsExpanded: "\u5DE5\u5177\u9762\u677F\u9ED8\u8BA4\u5C55\u5F00",
   thinkingExpanded: "\u601D\u8003\u9762\u677F\u9ED8\u8BA4\u5C55\u5F00",
   thinkingMaxChars: "\u4FDD\u7559\u7684\u601D\u8003\u5B57\u7B26\u6570",
@@ -1112,11 +1162,16 @@ var ZH = {
   statusReconnecting: "\u91CD\u8FDE\u4E2D",
   statusDisconnected: "\u672A\u8FDE\u63A5",
   statusError: "\u5F02\u5E38",
-  statusUnconfigured: "\u672A\u914D\u7F6E",
+  statusNoCli: "\u672A\u627E\u5230 lark-cli",
+  statusSignedOut: "\u8D26\u53F7\u672A\u8FDE\u63A5",
+  statusBusTaken: "\u4E8B\u4EF6\u603B\u7EBF\u88AB\u5176\u4ED6\u8FDB\u7A0B\u5360\u7528",
+  statusDisabled: "\u5DF2\u5173\u95ED",
+  statusDisabledHint: "\u5168\u5C40\u5F00\u5173\u5DF2\u5173\u95ED\u3002\u6253\u5F00\u4E0A\u65B9\u5F00\u5173\u5E76\u4FDD\u5B58\u540E\uFF0C\u673A\u5668\u4EBA\u4F1A\u91CD\u65B0\u8FDE\u63A5\u98DE\u4E66\u3002",
   statusDetail: "\u8BE6\u60C5",
   statusAppId: "\u5E94\u7528",
   statusDomain: "\u57DF\u540D",
   statusBot: "\u673A\u5668\u4EBA",
+  statusCli: "CLI",
   statusLastEvent: "\u6700\u8FD1\u4E8B\u4EF6",
   statusConversations: "\u4F1A\u8BDD\u6570",
   statusVersion: "\u7248\u672C",
@@ -1150,7 +1205,7 @@ var ZH = {
   permissionsApplyOverLimit: "\u8BE5\u5E94\u7528\u7248\u672C\u7684\u5BA1\u6279\u914D\u989D\u5DF2\u7528\u5B8C\uFF0C\u8BF7\u5728\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u3002",
   permissionsApplySuperScope: "\u8FD9\u662F\u9AD8\u654F\u611F\u6743\u9650\uFF0C\u53EA\u80FD\u5728\u5F00\u53D1\u8005\u540E\u53F0\u5F00\u901A\u3002",
   permissionsFailed: "\u6743\u9650\u64CD\u4F5C\u5931\u8D25\u3002",
-  permissionsNotConfigured: "\u8BF7\u5148\u586B\u5199\u51ED\u636E\u5E76\u4FDD\u5B58\uFF0C\u518D\u6821\u9A8C\u6743\u9650\u3002",
+  permissionsNotConfigured: "\u98DE\u4E66\u8FDE\u63A5\u5668\u8FD8\u6CA1\u6709\u5DF2\u8FDE\u63A5\u7684\u8D26\u53F7\u3002\u53BB\u5B83\u7684\u63D2\u4EF6\u9875\u8FDE\u63A5\u540E\u91CD\u65B0\u6821\u9A8C\u3002",
   permissionsUnavailable: "\u65E0\u6CD5\u6821\u9A8C\uFF08\u5BBF\u4E3B\u672A\u63D0\u4F9B\u8BBE\u7F6E\u9875 Web API\uFF09\u3002",
   permissionsCheckedAt: "\u6821\u9A8C\u65F6\u95F4",
   permissionsPendingScopes: "\u7B49\u5F85\u5BA1\u6279",
@@ -1218,18 +1273,20 @@ var STATUS_POLL_INTERVAL_MS = 5e3;
 var STATUS_PHASE_KEYS = {
   connected: "statusConnected",
   connecting: "statusConnecting",
-  reconnecting: "statusReconnecting",
-  disconnected: "statusDisconnected",
+  "no-cli": "statusNoCli",
+  "signed-out": "statusSignedOut",
+  "bus-taken": "statusBusTaken",
   error: "statusError",
-  unconfigured: "statusUnconfigured"
+  disabled: "statusDisabled"
 };
 var STATUS_PHASE_COLORS = {
   connected: "var(--dsw-alias-state-success-primary)",
   connecting: "var(--dsw-alias-state-warn-primary)",
-  reconnecting: "var(--dsw-alias-state-warn-primary)",
-  disconnected: "var(--dsw-alias-state-idle-primary)",
+  "no-cli": "var(--dsw-alias-state-warn-primary)",
+  "signed-out": "var(--dsw-alias-state-warn-primary)",
+  "bus-taken": "var(--dsw-alias-state-error-primary)",
   error: "var(--dsw-alias-state-error-primary)",
-  unconfigured: "var(--dsw-alias-label-secondary)"
+  disabled: "var(--dsw-alias-label-secondary)"
 };
 var SCOPE_LABEL_KEYS = {
   "message.send": "scopeMessageSend",
@@ -1387,6 +1444,7 @@ function permissionsFailureOf(cause) {
   const code = requestError !== null && typeof requestError.code === "string" ? requestError.code : "request-failed";
   const details = requestError !== null && requestError.details !== null && typeof requestError.details === "object" ? requestError.details : null;
   const feishuCode = details !== null && Number.isFinite(Number(details.feishuCode)) ? Number(details.feishuCode) : null;
+  if (code === "no-cli") return { kind: "not-configured", code, message, feishuCode: null };
   if (code === "not-configured") return { kind: "not-configured", code, message, feishuCode: null };
   if (code === "apply-failed" || code === "feishu-error") return { kind: "feishu", code, message, feishuCode };
   return { kind: "failed", code, message, feishuCode: null };
@@ -1665,7 +1723,7 @@ function createCatalog({ models, presets }) {
     if (inflight) return inflight;
     if (store.getSnapshot().status === "ready") return Promise.resolve();
     store.set({ ...store.getSnapshot(), status: "loading", error: null });
-    inflight = Promise.all([call("models", "modelCatalog"), call("presets", "list")]).then(([modelsResult, presetsResult]) => {
+    inflight = Promise.all([call("models", "catalog"), call("presets", "list")]).then(([modelsResult, presetsResult]) => {
       const failures = [modelsResult, presetsResult].filter((entry) => !entry.ok).map((entry) => entry.reason);
       store.set({
         status: "ready",
@@ -1700,7 +1758,7 @@ var PageBoundary = class extends import_react.default.Component {
     return this.props.children;
   }
 };
-function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
+function BridgeStatusCard({ t, refreshToken, onStatus }) {
   const [status, setStatus] = import_react.default.useState(null);
   const [failure, setFailure] = import_react.default.useState(null);
   const [loading, setLoading] = import_react.default.useState(false);
@@ -1710,6 +1768,9 @@ function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
   import_react.default.useEffect(() => () => {
     disposed.current = true;
   }, []);
+  import_react.default.useEffect(() => {
+    if (typeof onStatus === "function") onStatus(status);
+  }, [status, onStatus]);
   const load = import_react.default.useCallback(async () => {
     if (inflight.current) return;
     inflight.current = true;
@@ -1758,27 +1819,28 @@ function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
   const phaseLabel = failure !== null && status === null ? failure.unavailable ? t("statusUnavailable") : t("statusLoadFailed") : status === null ? t("loading") : phaseKey ? t(phaseKey) : t("statusLoadFailed");
   const neverLoaded = status === null;
   const dotColor = neverLoaded && failure !== null ? failure.unavailable ? "var(--dsw-alias-label-secondary)" : "var(--dsw-alias-state-error-primary)" : STATUS_PHASE_COLORS[phase] ?? "var(--dsw-alias-label-secondary)";
-  const hostedAppId = status !== null && typeof status.appId === "string" ? status.appId : "";
-  const appIdText = maskDisplayAppId(hostedAppId !== "" ? hostedAppId : formAppId) || "\u2014";
-  const hostedDomain = status !== null && typeof status.domain === "string" && status.domain !== "" ? status.domain : "";
-  const domainText = (hostedDomain !== "" ? hostedDomain : String(formDomain ?? "feishu")) === "lark" ? t("domainLark") : t("domainFeishu");
+  const appIdText = maskDisplayAppId(status !== null && typeof status.appId === "string" ? status.appId : "") || "\u2014";
+  const brandText = status !== null && typeof status.brand === "string" && status.brand === "lark" ? t("domainLark") : t("domainFeishu");
+  const cliPath = status !== null && typeof status.cliPath === "string" && status.cliPath !== "" ? status.cliPath : "";
+  const hintText = status !== null && typeof status.hint === "string" ? status.hint : "";
   const botName = status !== null && typeof status.botName === "string" ? status.botName : "";
   const lastEventText = status !== null && typeof status.lastEventAt === "number" && status.lastEventAt > 0 ? formatTimestamp(status.lastEventAt) || t("statusNever") : t("statusNever");
   const conversationsText = status !== null && Number.isFinite(status.conversations) ? String(status.conversations) : "\u2014";
   const versionText = status !== null && typeof status.version === "string" && status.version !== "" ? status.version : "\u2014";
-  const detailText = status !== null && (status.phase === "error" || status.phase === "disconnected") && typeof status.detail === "string" ? status.detail : "";
+  const detailText = status !== null && status.phase === "disabled" ? t("statusDisabledHint") : status !== null && (status.phase === "error" || status.phase === "bus-taken" || status.phase === "no-cli" || status.phase === "signed-out") && typeof status.detail === "string" ? status.detail : "";
   const meta = [
     { key: "app", label: t("statusAppId"), value: appIdText, mono: true },
-    { key: "domain", label: t("statusDomain"), value: domainText, mono: false }
+    { key: "domain", label: t("statusDomain"), value: brandText, mono: false }
   ];
   if (botName !== "") meta.push({ key: "bot", label: t("statusBot"), value: botName, mono: false });
+  if (cliPath !== "") meta.push({ key: "cli", label: t("statusCli"), value: cliPath, mono: true });
   meta.push(
     { key: "lastEvent", label: t("statusLastEvent"), value: lastEventText, mono: false },
     { key: "conversations", label: t("statusConversations"), value: conversationsText, mono: true },
     { key: "version", label: t("statusVersion"), value: versionText, mono: true }
   );
   const failureText = failure === null ? "" : failure.unavailable ? t("statusUnavailable") : (t("statusLoadFailed") + " " + (failure.message !== "" ? failure.message : "")).trim();
-  const reconnectDisabled = reconnecting || status === null || status.phase === "unconfigured" || status.phase === "connecting";
+  const reconnectDisabled = reconnecting || status === null || status.phase === "connecting" || status.phase === "disabled";
   return h(
     "div",
     { "data-feishu-bridge-status": phase, style: statusCardStyle },
@@ -1801,6 +1863,9 @@ function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
       },
       failureText
     ) : null,
+    // The bus-taken and missing-scope cases come with a hint: the failure text
+    // alone says what broke, not what to do about it.
+    hintText !== "" ? h("div", { style: { fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" } }, hintText) : null,
     detailText !== "" ? h("div", { style: permissionDetailStyle }, t("statusDetail") + " \xB7 " + detailText) : null,
     h(
       "div",
@@ -1836,6 +1901,48 @@ function BridgeStatusCard({ t, refreshToken, formAppId, formDomain }) {
           style: { ...secondaryButtonStyle, opacity: reconnectDisabled ? 0.6 : 1, cursor: reconnectDisabled ? "not-allowed" : "pointer" }
         },
         reconnecting ? t("statusReconnecting") : t("statusReconnect")
+      )
+    )
+  );
+}
+function AccountSourceNote({ t }) {
+  return h(
+    "div",
+    {
+      "data-feishu-account-source": "1",
+      style: {
+        ...statusCardStyle,
+        gap: 6,
+        marginBottom: 12,
+        background: "var(--dsw-alias-bg-secondary)"
+      }
+    },
+    h(
+      "div",
+      { style: { fontSize: 13, fontWeight: 600, color: "var(--dsw-alias-label-primary)" } },
+      t("accountSourceTitle")
+    ),
+    h(
+      "div",
+      { style: { fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" } },
+      t("accountSourceBody")
+    ),
+    h(
+      "div",
+      { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+      h(
+        "button",
+        {
+          type: "button",
+          style: { ...secondaryButtonStyle, cursor: "pointer" },
+          onClick: () => {
+            try {
+              pluginActions.openPluginsPage?.("@deepseek-ai/dsh-feishu");
+            } catch {
+            }
+          }
+        },
+        t("accountSourceOpen")
       )
     )
   );
@@ -2070,6 +2177,226 @@ function PermissionsPanel({ t, features }) {
     )
   );
 }
+var ACCESS_EVENT_POLL_MS = 8e3;
+function AccessEventsPanel({ t, mode, onAllowed }) {
+  const [events, setEvents] = import_react.default.useState(null);
+  const [failure, setFailure] = import_react.default.useState("");
+  const [busy, setBusy] = import_react.default.useState("");
+  const [flash, setFlash] = import_react.default.useState("");
+  const disposed = import_react.default.useRef(false);
+  const inflight = import_react.default.useRef(false);
+  import_react.default.useEffect(() => () => {
+    disposed.current = true;
+  }, []);
+  const load = import_react.default.useCallback(async () => {
+    if (inflight.current) return;
+    inflight.current = true;
+    try {
+      const value = await fetchAccessEvents();
+      if (disposed.current) return;
+      setEvents(Array.isArray(value?.events) ? value.events : []);
+      setFailure("");
+    } catch (cause) {
+      if (disposed.current) return;
+      const unavailable = cause instanceof ApiRequestError && cause.status === 404;
+      setFailure(unavailable ? t("accessEventsUnavailable") : cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      inflight.current = false;
+    }
+  }, []);
+  const watching = mode === "allowlist";
+  import_react.default.useEffect(() => {
+    if (!watching) return void 0;
+    void load();
+    const timer = setInterval(() => load(), ACCESS_EVENT_POLL_MS);
+    return () => clearInterval(timer);
+  }, [load, watching]);
+  const act = async (rowId, action) => {
+    if (busy !== "") return;
+    setBusy(rowId);
+    setFlash("");
+    try {
+      const value = action === "allow" ? await allowAccessEvent(rowId) : await dismissAccessEvent(rowId);
+      if (disposed.current) return;
+      setEvents(Array.isArray(value?.events) ? value.events : []);
+      setFailure("");
+      if (action === "allow") {
+        setFlash(value?.allowed?.alreadyPresent === true ? t("accessAllowAlready") : t("accessAllowed"));
+        if (typeof onAllowed === "function") onAllowed(value?.allowed ?? {});
+      }
+    } catch (cause) {
+      if (disposed.current) return;
+      setFailure(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (!disposed.current) setBusy("");
+    }
+  };
+  const onClear = async () => {
+    if (busy !== "") return;
+    setBusy("*");
+    setFlash("");
+    try {
+      await clearAccessEvents();
+      if (!disposed.current) {
+        setEvents([]);
+        setFailure("");
+      }
+    } catch (cause) {
+      if (!disposed.current) setFailure(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (!disposed.current) setBusy("");
+    }
+  };
+  const rows = Array.isArray(events) ? events : null;
+  const allowlistOff = mode !== "allowlist";
+  const head = h(
+    "div",
+    { style: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 } },
+    h(
+      "div",
+      { style: { flex: 1, fontSize: 12, color: "var(--dsw-alias-label-secondary)", lineHeight: "18px" } },
+      t("accessEventsHint")
+    ),
+    h(
+      "button",
+      { type: "button", disabled: busy !== "" || rows === null || rows.length === 0, onClick: onClear, style: { ...secondaryButtonStyle, opacity: busy !== "" ? 0.6 : 1 } },
+      t("accessEventsClear")
+    ),
+    h(
+      "button",
+      { type: "button", disabled: busy !== "", onClick: () => {
+        void load();
+      }, style: { ...secondaryButtonStyle, opacity: busy !== "" ? 0.6 : 1 } },
+      t("accessEventsRefresh")
+    )
+  );
+  if (allowlistOff) {
+    return h(
+      "div",
+      { style: { marginBottom: 14 } },
+      h(
+        "div",
+        { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)", lineHeight: "18px" } },
+        t("accessEventsOnlyAllowlist")
+      )
+    );
+  }
+  if (rows === null) {
+    return h(
+      "div",
+      { style: { marginBottom: 14, fontSize: 12, color: "var(--dsw-alias-label-secondary)" } },
+      failure !== "" ? failure : t("loading")
+    );
+  }
+  if (rows.length === 0) {
+    return h(
+      "div",
+      { "data-feishu-access-events": "empty", style: { marginBottom: 14 } },
+      head,
+      h(
+        "div",
+        { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)", lineHeight: "18px" } },
+        failure !== "" ? failure : t("accessEventsEmpty")
+      )
+    );
+  }
+  return h(
+    "div",
+    { "data-feishu-access-events": "list", style: { marginBottom: 16 } },
+    head,
+    h(
+      "div",
+      { style: { display: "flex", flexDirection: "column", gap: 8 } },
+      ...rows.map(
+        (row) => h(
+          "div",
+          {
+            key: String(row.id),
+            "data-feishu-access-event": String(row.id),
+            style: {
+              border: "0.5px solid var(--dsw-alias-border-l2)",
+              borderRadius: 8,
+              padding: "10px 12px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              background: "var(--dsw-alias-bg-l2, transparent)"
+            }
+          },
+          h(
+            "div",
+            { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 } },
+            h(
+              "span",
+              { style: { fontSize: 11, padding: "1px 6px", borderRadius: 4, background: "var(--dsw-alias-bg-l3, rgba(0,0,0,0.06))", color: "var(--dsw-alias-label-secondary)" } },
+              row.chatType === "group" ? t("accessEventGroup") : t("accessEventP2p")
+            ),
+            // The name is what the admin recognises; the open_id is what the
+            // allowlist stores, so both are shown — the name first, at reading
+            // size, and the id beside it in the same monospace face as the chat.
+            h(
+              "span",
+              { style: { fontSize: 13, fontWeight: 600, color: "var(--dsw-alias-label-primary)" } },
+              row.senderName !== "" ? row.senderName : row.senderOpenId
+            ),
+            row.senderName !== "" ? h(
+              "span",
+              { style: { fontSize: 11, color: "var(--dsw-alias-label-secondary)", fontFamily: "ui-monospace, monospace" } },
+              row.senderOpenId
+            ) : null,
+            row.count > 1 ? h("span", { style: { fontSize: 11, color: "var(--dsw-alias-label-secondary)" } }, t("accessEventCount").replace("{count}", String(row.count))) : null,
+            h(
+              "span",
+              { style: { flex: 1, minWidth: 0, fontSize: 11, color: "var(--dsw-alias-label-secondary)", textAlign: "right" } },
+              formatTimestamp(row.lastAt)
+            )
+          ),
+          row.chatType === "group" ? h(
+            "div",
+            { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)", fontFamily: "ui-monospace, monospace" } },
+            `${t("accessEventChat")} ${row.chatName !== "" ? `${row.chatName} ` : ""}${row.chatId}`
+          ) : null,
+          h(
+            "div",
+            { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 } },
+            h(
+              "span",
+              { style: { fontSize: 11, color: "var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary))" } },
+              row.reason === "chat-not-allowlisted" ? t("accessEventReasonChat") : row.reason === "sender-not-allowlisted" ? t("accessEventReasonSender") : t("accessEventReasonUser")
+            ),
+            row.text !== "" ? h("span", { style: { flex: 1, minWidth: 120, fontSize: 11, color: "var(--dsw-alias-label-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, `\u300C${row.text}\u300D`) : h("span", { style: { flex: 1 } }),
+            h(
+              "button",
+              {
+                type: "button",
+                disabled: busy !== "",
+                onClick: () => {
+                  void act(String(row.id), "allow");
+                },
+                style: { ...permissionsPrimaryButtonStyle, height: 26, opacity: busy !== "" ? 0.6 : 1, cursor: busy !== "" ? "not-allowed" : "pointer" }
+              },
+              t("accessAllow")
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                disabled: busy !== "",
+                onClick: () => {
+                  void act(String(row.id), "dismiss");
+                },
+                style: { ...secondaryButtonStyle, height: 26, opacity: busy !== "" ? 0.6 : 1 }
+              },
+              t("accessDismiss")
+            )
+          )
+        )
+      )
+    ),
+    flash !== "" ? h("div", { role: "status", style: { fontSize: 12, color: "var(--dsw-alias-label-secondary)" } }, flash) : null,
+    failure !== "" ? h("div", { role: "alert", style: { fontSize: 12, color: "var(--dsw-alias-state-error-primary)" } }, failure) : null
+  );
+}
 function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, settings }) {
   const [advanced, setAdvanced] = import_react.default.useState(false);
   const [draft, setDraft] = import_react.default.useState({});
@@ -2093,8 +2420,6 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
   }
   const value = state.value ?? {};
   const writable = state.writable !== false;
-  const secretStored = read(value, ["connection", "appSecret"], "") !== "";
-  const secretInput = draft.secret ?? "";
   const edit = (path, next) => {
     setDraft((current2) => ({ ...current2, [path.join(".")]: next }));
     setFailed(false);
@@ -2205,7 +2530,7 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
     setFailed(false);
     setSaveError("");
     try {
-      const ops = buildSaveOps(draft, secretInput);
+      const ops = buildSaveOps(draft);
       if (ops.length === 0) {
         setSavedAt(Date.now());
         return;
@@ -2460,63 +2785,39 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
       h(
         Section,
         { title: t("connection") },
-        h(BridgeStatusCard, {
-          t,
-          refreshToken: statusRefreshToken,
-          formAppId: String(current(["connection", "appId"], "") ?? ""),
-          formDomain: String(current(["connection", "domain"], "feishu") ?? "feishu")
-        }),
-        textField(["connection", "appId"], t("appId"), t("appIdHint")),
-        h(
-          Field,
-          { label: t("appSecret"), hint: t("appSecretHint") },
-          h("input", {
-            type: "password",
-            value: secretInput,
-            disabled,
-            placeholder: secretStored ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\uFF08" + t("appSecretStored") + "\uFF09" : "",
-            autoComplete: "new-password",
-            onChange: (event) => {
-              setDraft((currentDraft) => ({ ...currentDraft, secret: event.target.value, clearSecret: false }));
-              setFailed(false);
-            },
-            style: inputStyle
-          }),
-          secretStored ? h(
-            "label",
-            { style: { display: "flex", gap: 6, alignItems: "center", fontSize: 12, color: "var(--dsw-alias-label-secondary)" } },
-            h("input", {
-              type: "checkbox",
-              checked: draft.clearSecret === true,
-              disabled,
-              onChange: (event) => {
-                setDraft((currentDraft) => ({ ...currentDraft, clearSecret: event.target.checked, secret: "" }));
-                setFailed(false);
-              }
-            }),
-            t("appSecretClear")
-          ) : null
-        ),
-        selectField(["connection", "domain"], t("domain"), [
-          ["feishu", "domainFeishu"],
-          ["lark", "domainLark"]
-        ]),
         h(
           "div",
-          { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 } },
-          selectField(["connection", "logLevel"], t("logLevel"), [
-            ["error", "error"],
-            ["warn", "warn"],
-            ["info", "info"],
-            ["debug", "debug"]
-          ]),
+          {
+            "data-feishu-bot-switch": current(["connection", "enabled"], true) === false ? "off" : "on",
+            style: { ...statusCardStyle, gap: 2, marginBottom: 12 }
+          },
           h(Toggle, {
-            label: t("debug"),
-            checked: current(["connection", "debug"], false) === true,
+            label: t("botEnabled"),
+            checked: current(["connection", "enabled"], true) !== false,
             disabled,
-            onChange: (next) => edit(["connection", "debug"], next)
-          })
-        )
+            onChange: (next) => edit(["connection", "enabled"], next)
+          }),
+          h(
+            "div",
+            { style: { fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-label-secondary)" } },
+            t("botEnabledHint")
+          )
+        ),
+        h(BridgeStatusCard, {
+          t,
+          refreshToken: statusRefreshToken
+        }),
+        h(AccountSourceNote, { t }),
+        // The CLI location is the only connection setting this plugin owns. It
+        // is normally empty: the connector manages one installation, and pinning
+        // a directory is only for a deployment with several.
+        textField(["connection", "binDir"], t("binDir"), t("binDirHint")),
+        h(Toggle, {
+          label: t("debug"),
+          checked: current(["connection", "debug"], false) === true,
+          disabled,
+          onChange: (next) => edit(["connection", "debug"], next)
+        })
       )
     ),
     h(
@@ -2541,6 +2842,27 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
           ["open", "modeOpen"],
           ["allowlist", "modeAllowlist"]
         ]),
+        // Recent refusals come first: in allowlist mode they are the actionable
+        // part of this section (who was turned away, and the button that fixes
+        // it), while the two textareas below stay the authoritative lists.
+        h(AccessEventsPanel, {
+          t,
+          mode: String(current(["access", "mode"], "open")),
+          // The button writes the real configuration underneath this form. Two
+          // things have to follow it: a buffered edit of either list is dropped
+          // (otherwise pressing Save later would write the pre-click values back
+          // over what the button just added), and the snapshot is refreshed so
+          // the textareas show the stored lists.
+          onAllowed: () => {
+            setDraft((currentDraft) => {
+              const next = { ...currentDraft };
+              delete next["access.allowUsers"];
+              delete next["access.allowChats"];
+              return next;
+            });
+            if (typeof onSaved === "function") onSaved();
+          }
+        }),
         String(current(["access", "mode"], "open")) === "allowlist" ? h(
           "div",
           null,
@@ -2588,7 +2910,18 @@ function FeishuAgentBody({ state, mutate, t, catalog, loadCatalog, onSaved, sett
       h(
         Section,
         { title: t("agentPromptSection") },
-        textAreaField(["session", "prompt"], t("agentPrompt"), t("agentPromptHint"), 5)
+        h(Toggle, {
+          label: t("agentPromptOverride"),
+          checked: current(["session", "promptOverride"], false) === true,
+          disabled,
+          onChange: (next) => edit(["session", "promptOverride"], next)
+        }),
+        textAreaField(
+          ["session", "prompt"],
+          current(["session", "promptOverride"], false) === true ? t("agentPromptGlobal") : t("agentPrompt"),
+          current(["session", "promptOverride"], false) === true ? t("agentPromptOverrideHint") : t("agentPromptHint"),
+          5
+        )
       )
     ),
     h(
@@ -2880,6 +3213,7 @@ function SettingsSectionPage(props) {
   }));
 }
 var TITLE_MARKER = "\u98DE\u4E66";
+var RESULT_FENCE_LANGUAGES = ["result", "feishu-result"];
 function FeishuGlyph({ size = 14 }) {
   return h("img", {
     src: FEISHU_LOGO_DATA_URI,
@@ -2899,11 +3233,14 @@ function SessionRowLeading(props) {
   if (typeof title !== "string" || !title.startsWith(TITLE_MARKER)) return null;
   return h(FeishuGlyph);
 }
+function HideResultFence() {
+  return null;
+}
 var index_default = {
-  // `remote` and its two namespaces are separate Cordis services: the container
+  // `remote` and its namespaces are separate Cordis services: the container
   // alone cannot read a namespace, and a runtime ctx.inject never resolves one.
-  // Both namespaces ship with the web-app bundle, so they are static deps here.
-  inject: ["slots", "configForms", "locale", "remote", "remote.session", "remote.agentPresets", "remote.settings"],
+  // The namespaces ship with the web-app bundle, so they are static deps here.
+  inject: ["slots", "configForms", "locale", "remote", "remote.models", "remote.agentPresets", "remote.settings"],
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), "feishu-agent: settings dictionaries");
     pluginActions.openAgentSession = (prompt) => {
@@ -2919,7 +3256,7 @@ var index_default = {
     };
     const form = ctx.configForms.get(ENTRY_ID);
     const catalog = createCatalog({
-      models: ctx.remote.session,
+      models: ctx.remote.models,
       presets: ctx.remote.agentPresets
     });
     pluginSources.form = form;
@@ -2960,6 +3297,22 @@ var index_default = {
       ),
       "feishu-agent: session row leading mark"
     );
+    for (const key of RESULT_FENCE_LANGUAGES) {
+      ctx.effect(
+        () => ctx.slots.inject(
+          "conversation.chat.markdown.fence",
+          () => ctx.slots.register(
+            {
+              name: "conversation.chat.markdown.fence",
+              key,
+              id: `feishu-agent/result-fence/${key}`
+            },
+            HideResultFence
+          )
+        ),
+        `feishu-agent: hide ${key} fence`
+      );
+    }
     ctx.effect(
       () => ctx.configForms.whileServed(
         [ENTRY_ID],

@@ -17,7 +17,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { FeishuClient, extractText, forwardedTextFromItems, quotedTextFromMessage } from '../lib/feishu/index.js';
+import { extractText, forwardedTextFromItems, quotedTextFromMessage } from '../lib/feishu/index.js';
+import { LarkCliError } from '../lib/lark/cli.js';
+import { FeishuCliClient } from '../lib/lark/client.js';
+import { fakeRunner } from './helpers/fake-cli.js';
 import { ConversationManager } from '../lib/session/manager.js';
 import { SessionRegistry } from '../lib/session/registry.js';
 
@@ -120,36 +123,21 @@ test('the English body Feishu substitutes is never treated as message text', () 
 });
 
 test('getMessage expands a merged forward from the read it already made', async () => {
-  const calls = [];
-  const sdk = {
-    Client: class {
-      constructor() {
-        this.im = {
-          message: {
-            get: async (payload) => {
-              calls.push(payload);
-              return {
-                code: 0,
-                data: {
-                  items: [
-                    forwardRoot('om_fwd'),
-                    forwardedItem({ id: 'om_1', upper: 'om_fwd', text: '转发里的原话', sender: 'ou_a', time: 1793773025000 }),
-                  ],
-                },
-              };
-            },
-          },
-        };
-        this.contact = { v3: { user: { get: async () => ({ code: 0, data: { user: { name: '张三' } } }) } } };
-      }
+  const { runner, calls } = fakeRunner({
+    routes: {
+      'GET /open-apis/im/v1/messages/': {
+        items: [
+          forwardRoot('om_fwd'),
+          forwardedItem({ id: 'om_1', upper: 'om_fwd', text: '转发里的原话', sender: 'ou_a', time: 1793773025000 }),
+        ],
+      },
+      'contact +get-user': { user: { name: '张三' } },
     },
-    LoggerLevel: { error: 0, warn: 1, info: 2, debug: 3 },
-  };
-  const client = new FeishuClient({ appId: 'a', appSecret: 'b', sdk });
-  await client.ensureClient();
+  });
+  const client = new FeishuCliClient({ runner, executable: '/fake/bin/lark-cli' });
   const message = await client.getMessage('om_fwd');
-  assert.equal(calls.length, 1, 'one read serves the whole record');
-  assert.equal(calls[0].params.card_msg_content_type, 'raw_card_content');
+  assert.equal(calls.filter((call) => call.kind === 'api').length, 1, 'one read serves the whole record');
+  assert.equal(calls[0].options.params.card_msg_content_type, 'raw_card_content');
   assert.equal(message.messageType, 'merge_forward');
   assert.equal(message.deleted, false);
   assert.match(message.text, /张三：转发里的原话/);
@@ -158,43 +146,26 @@ test('getMessage expands a merged forward from the read it already made', async 
 
 test('a tenant that denies contact reads is asked once, not once per sender', async () => {
   let contactCalls = 0;
-  const sdk = {
-    Client: class {
-      constructor() {
-        this.im = {
-          message: {
-            get: async () => ({
-              code: 0,
-              data: {
-                items: [
-                  forwardRoot('om_fwd'),
-                  forwardedItem({ id: 'om_1', upper: 'om_fwd', sender: 'ou_a', text: '甲', time: 1 }),
-                  forwardedItem({ id: 'om_2', upper: 'om_fwd', sender: 'ou_b', text: '乙', time: 2 }),
-                  forwardedItem({ id: 'om_3', upper: 'om_fwd', sender: 'ou_c', text: '丙', time: 3 }),
-                ],
-              },
-            }),
-          },
-        };
-        this.contact = {
-          v3: {
-            user: {
-              get: async () => {
-                contactCalls += 1;
-                const error = new Error('Request failed with status code 400');
-                error.response = { data: { code: 41050, msg: 'no user authority error' } };
-                throw error;
-              },
-            },
-          },
-        };
-      }
+  const { runner } = fakeRunner({
+    routes: {
+      'GET /open-apis/im/v1/messages/': {
+        items: [
+          forwardRoot('om_fwd'),
+          forwardedItem({ id: 'om_1', upper: 'om_fwd', sender: 'ou_a', text: '甲', time: 1 }),
+          forwardedItem({ id: 'om_2', upper: 'om_fwd', sender: 'ou_b', text: '乙', time: 2 }),
+          forwardedItem({ id: 'om_3', upper: 'om_fwd', sender: 'ou_c', text: '丙', time: 3 }),
+        ],
+      },
+      'contact +get-user': () => {
+        contactCalls += 1;
+        throw new LarkCliError('no user authority error', { code: 41050 });
+      },
     },
-    LoggerLevel: { error: 0, warn: 1, info: 2, debug: 3 },
-  };
-  const client = new FeishuClient({ appId: 'a', appSecret: 'b', sdk });
-  await client.ensureClient();
+  });
+  const client = new FeishuCliClient({ runner, executable: '/fake/bin/lark-cli' });
   const first = await client.getMessage('om_fwd');
+  // The read names no sender, so the first unreachable lookup decides the
+  // tenant's answer for everyone in the record.
   assert.equal(contactCalls, 1, 'the first denial answers for the whole tenant');
   assert.match(first.text, /ou_a：甲/);
   const second = await client.getMessage('om_fwd');

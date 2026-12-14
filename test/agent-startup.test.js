@@ -25,6 +25,7 @@ function makeConfig({ context = false } = {}) {
       reasoningEffort: ref('low'),
       agentPreset: ref('ticket-agent'),
       prompt: ref(''),
+      promptOverride: ref(false),
       context: {
         enabled: ref(context),
         guidance: ref(''),
@@ -100,6 +101,12 @@ function agentsContext({ get, resume, create } = {}) {
     on: () => () => {},
   };
 }
+
+test('keeps the reply convention passed at construction', () => {
+  const { manager } = makeManager(agentsContext());
+  assert.equal(typeof manager.replyConvention, 'function');
+  assert.equal(manager.replyConvention(), '');
+});
 
 test('adopts the live agent another consumer published instead of resuming', async () => {
   const live = makeAgent(BINDING.sessionId);

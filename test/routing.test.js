@@ -38,6 +38,8 @@ function routingConfig() {
     reasoningEffort: '',
     agentPreset: '',
     busyMode: 'steer',
+    prompt: '',
+    promptOverride: false,
   });
 }
 
@@ -435,6 +437,123 @@ test('the card convention is registered per agent, never deployment-wide', async
     assert.equal(deployment.text(), '调用工具前先确认参数。');
     assert.match(sections.find((entry) => entry.name === 'feishu-agent:reply-convention').text, /飞书卡片回复约定/);
     assert.equal(contexts.length, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+
+test('the deployment prompt replaces the prompt but keeps every tool instruction', async () => {
+  const { manager, cleanup } = await makeHarness();
+  try {
+    const sections = [];
+    const listeners = [];
+    let override = true;
+    let prompt = '只按这份全局提示词回答。';
+    manager.replyConvention = () => '## 飞书卡片回复约定';
+    manager.config.session.prompt = { get: () => prompt };
+    manager.config.session.promptOverride = { get: () => override };
+    manager.registerContext(
+      {
+        get: (name) =>
+          name === 'systemPrompt'
+            ? {
+                context: () => () => {},
+                section: (definition) => {
+                  sections.push(definition);
+                  return () => {};
+                },
+                getContextOrder: () => 210,
+                getSectionOrder: () => 500,
+              }
+            : undefined,
+        effect: (fn) => fn(),
+        on: (event, listener, options) => {
+          listeners.push({ event, listener, options });
+          return () => {};
+        },
+      },
+      { text: '' },
+    );
+
+    const deployment = sections.find((entry) => entry.name === 'feishu-agent:deployment-prompt');
+    // With an event API available, the waterfall does the replacement; the
+    // complete fallback stays off so tool sections survive.
+    assert.equal(deployment.complete, false);
+    assert.match(deployment.text(), /只按这份全局提示词回答/);
+    assert.match(deployment.text(), /飞书卡片回复约定/);
+
+    const [listener] = listeners;
+    assert.equal(listener.event, 'system-prompt/assemble');
+    assert.equal(listener.options?.prepend, true, 'runs after every other section transform');
+    // Every assembled section carries an `order`; the session persists these
+    // objects into its system/message event, where an undefined field is not
+    // JSON-serializable and aborts the turn.
+    const section = (name, text, order) => ({ name, text, order, interpolate: true });
+    const assembly = {
+      sections: [
+        section('feishu-agent:deployment-prompt', '只按这份全局提示词回答。', 501),
+        section('feishu-agent:reply-convention', '## 飞书卡片回复约定', 500),
+        section('tool:bash', 'check the exit code', 1),
+        section('tools:ptc-only', 'only run_code is callable directly', 2),
+        section('tools:sdk', 'class Tools { ... }', 3),
+        section('mcp:demo', 'server instructions', 4),
+        section('mcp-resource-servers', 'resource server names', 5),
+        section('context:file-reference', 'at-prefixed paths', 6),
+        section('ui:deliverable-file-references', 'present deliverables', 7),
+        section('team:policy', 'team tool policy', 8),
+        section('plan:policy', 'planning only', 9),
+        section('harness:identity', 'You are an AI agent', 10),
+      ],
+      contexts: [{ name: 'feishu-conversation', text: 'chat facts' }],
+      variables: { working_directory: '/tmp' },
+    };
+    const next = async () => assembly;
+    const replaced = await listener.listener(assembly, {}, next);
+
+    assert.deepEqual(
+      replaced.sections.map((entry) => entry.name),
+      [
+        'feishu-agent:deployment-prompt',
+        'tool:bash',
+        'tools:ptc-only',
+        'tools:sdk',
+        'mcp:demo',
+        'mcp-resource-servers',
+        'context:file-reference',
+        'ui:deliverable-file-references',
+        'team:policy',
+      ],
+      'only the persona/other sections are replaced; every tool instruction survives',
+    );
+    assert.match(replaced.sections[0].text, /只按这份全局提示词回答/);
+    assert.match(replaced.sections[0].text, /飞书卡片回复约定/);
+    assert.deepEqual(replaced.contexts, assembly.contexts, 'runtime and Feishu contexts are untouched');
+    assert.deepEqual(replaced.variables, assembly.variables);
+    // The Session snapshots the assembled sections into its system/message
+    // event; undefined metadata (a rebuilt { name, text } object) is not
+    // JSON-serializable there and aborts the turn with
+    // `session event "system/message" carries non-JSON-serializable data`.
+    assert.deepEqual(
+      replaced.sections.map((entry) => entry.order),
+      [501, 1, 2, 3, 4, 5, 6, 7, 8],
+      'section order survives the rewrite',
+    );
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(replaced.sections)),
+      replaced.sections,
+      'the rewritten sections survive the session JSON snapshot',
+    );
+
+    // The checkbox is read live: unchecking restores append mode for the next
+    // turn without recreating the Agent.
+    override = false;
+    assert.equal(await listener.listener(assembly, {}, next), assembly);
+
+    // Checking it with an empty prompt must not erase the built-in prompt.
+    override = true;
+    prompt = '';
+    assert.equal(await listener.listener(assembly, {}, next), assembly);
   } finally {
     await cleanup();
   }
