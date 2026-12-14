@@ -1,11 +1,24 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 
 import plugin from '../index.js';
+
+// The Host half stores diagnostics under DSH_HOME/feishu-agent. Point the
+// suite at a throwaway home so running tests cannot overwrite a live Host's
+// status file.
+const home = mkdtempSync(join(tmpdir(), 'feishu-agent-home-'));
+const previousHome = process.env.DSH_HOME;
+process.env.DSH_HOME = home;
+after(async () => {
+  if (previousHome === undefined) delete process.env.DSH_HOME;
+  else process.env.DSH_HOME = previousHome;
+  await rm(home, { recursive: true, force: true });
+});
 
 /**
  * Wrap one plain config tree so every leaf exposes the volatile `.get()`
